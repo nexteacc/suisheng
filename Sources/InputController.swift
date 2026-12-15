@@ -1,0 +1,163 @@
+import Cocoa
+import InputMethodKit
+
+/// 随声 macOS 输入法控制器
+/// 系统只在当前存在可输入的文字光标时才会调用 activateServer，因此无需猜测光标位置。
+@objc(SuiShengInputController)
+final class SuiShengInputController: IMKInputController {
+    private weak var currentClient: (AnyObject & IMKTextInput)?
+    private var currentMarkedText: String = ""
+
+    override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
+        super.init(server: server, delegate: delegate, client: inputClient)
+        let bundle = (self.client()?.bundleIdentifier() ?? "nil")
+        AppLog.shared.info("IMK", "controller init clientBundle=\(bundle)")
+    }
+
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        let resolvedClient: (AnyObject & IMKTextInput)? = (sender as? (AnyObject & IMKTextInput)) ?? self.client()
+        let bundle = resolvedClient?.bundleIdentifier() ?? "nil"
+        AppLog.shared.info("IMK", "activateServer raw sender=\(sender != nil) resolved=\(resolvedClient != nil) bundle=\(bundle)")
+        currentClient = resolvedClient
+        currentMarkedText = ""
+        SessionCoordinator.shared.controllerDidActivate(self)
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        let bundle = activeClient()?.bundleIdentifier() ?? "nil"
+        AppLog.shared.info("IMK", "deactivateServer bundle=\(bundle)")
+        commitMarkedTextIfNeeded()
+        SessionCoordinator.shared.controllerDidDeactivate(self)
+        currentClient = nil
+        super.deactivateServer(sender)
+    }
+
+    override func commitComposition(_ sender: Any!) {
+        commitMarkedTextIfNeeded()
+    }
+
+    /// 显示正在识别中的文字（带下划线，可被豆包后续返回动态纠错替换）
+    func updateMarkedText(_ text: String) {
+        guard let client = activeClient() else {
+            AppLog.shared.warn("IMK", "updateMarkedText skipped: activeClient is nil")
+            return
+        }
+        if text.isEmpty && currentMarkedText.isEmpty { return }
+        currentMarkedText = text
+        let attr: [NSAttributedString.Key: Any] = [
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        let attributed = NSAttributedString(string: text, attributes: attr)
+        let selection = NSRange(location: (text as NSString).length, length: 0)
+        let replace = NSRange(location: NSNotFound, length: NSNotFound)
+        client.setMarkedText(attributed, selectionRange: selection, replacementRange: replace)
+    }
+
+    /// 正式写入已定稿的文字（下划线消失，成为正式内容）
+    func commitText(_ text: String) {
+        guard let client = activeClient(), !text.isEmpty else {
+            if !text.isEmpty { AppLog.shared.warn("IMK", "commitText skipped: activeClient is nil") }
+            return
+        }
+        currentMarkedText = ""
+        let replace = NSRange(location: NSNotFound, length: NSNotFound)
+        client.insertText(text, replacementRange: replace)
+        AppLog.shared.info("IMK", "insertText len=\(text.count)")
+        AppConfig.shared.recordWrittenCharacters(text)
+    }
+
+    /// 将当前残留的未定稿文字直接定稿写入
+    func commitMarkedTextIfNeeded() {
+        guard !currentMarkedText.isEmpty else { return }
+        let text = currentMarkedText
+        commitText(text)
+    }
+
+    /// 清空未定稿文字（不写入）
+    func clearMarkedText() {
+        guard let client = activeClient(), !currentMarkedText.isEmpty else { return }
+        currentMarkedText = ""
+        let replace = NSRange(location: NSNotFound, length: NSNotFound)
+        client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: replace)
+    }
+
+    /// 处理键盘事件：
+    /// - 回车键：先把未定稿的字正式写入，再把回车交给目标应用（发送）
+    /// - ESC：取消当前未定稿文字
+    /// - 其他按键：手动优先，定稿当前字并把按键交给目标应用，同时通知协调器切回原输入法
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event, event.type == .keyDown else { return false }
+
+        // 忽略随声 DirectTextWriter 自己发出的合成键盘事件
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DirectTextWriter.syntheticEventTag {
+            return false
+        }
+
+        let keyCode = event.keyCode
+        let isReturn = (keyCode == 36 || keyCode == 76)
+        let isEscape = (keyCode == 53)
+
+        if isReturn {
+            commitMarkedTextIfNeeded()
+            SessionCoordinator.shared.userPressedReturn()
+            return false // 让回车继续传给微信/浏览器等应用执行发送
+        }
+
+        if isEscape {
+            if !currentMarkedText.isEmpty {
+                clearMarkedText()
+                return true
+            }
+            return false
+        }
+
+        // 非打字控制键（退格、删除、方向键、Tab、PageUp/Down、Home/End）直接透传给应用，
+        // 不触发切走输入法，方便删改错字后继续说话
+        let nonTypingKeyCodes: Set<UInt16> = [
+            48,  // Tab
+            51,  // Backspace / Delete
+            115, // Home
+            116, // Page Up
+            117, // Forward Delete
+            119, // End
+            121, // Page Down
+            123, 124, 125, 126 // Left, Right, Down, Up
+        ]
+        if nonTypingKeyCodes.contains(keyCode) {
+            commitMarkedTextIfNeeded()
+            return false
+        }
+
+        // 只有在真正敲字母/数字/标点（且不带 Cmd/Ctrl/Opt 修饰键）准备手动打字时，才切回原输入法
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        if mods.isEmpty, let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
+            let isPrintable = chars.unicodeScalars.contains { scalar in
+                scalar.value >= 0x20 && scalar.value != 0x7F
+            }
+            if isPrintable {
+                commitMarkedTextIfNeeded()
+                SessionCoordinator.shared.userStartedManualTyping()
+            }
+        }
+        return false
+    }
+
+    override func menu() -> NSMenu! {
+        let menu = NSMenu(title: "随声")
+        let settings = NSMenuItem(title: "随声设置…", action: #selector(openSettingsFromIMK), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+        return menu
+    }
+
+    @objc private func openSettingsFromIMK() {
+        AppDelegate.shared?.showSettings()
+    }
+
+    private func activeClient() -> (AnyObject & IMKTextInput)? {
+        if let c = currentClient { return c }
+        return client()
+    }
+}

@@ -1,0 +1,709 @@
+import Foundation
+import Combine
+import AppKit
+import Carbon
+import CoreGraphics
+
+/// 应用实时状态
+enum SuiShengState: Equatable {
+    case standby                    // 待命：已在随声输入法中，一直在听
+    case writing                    // 书写中：正在往输入框写字
+    case paused                     // 已暂停：手动暂停，已关麦
+    case inactiveInputSource        // 未切到随声输入法：已自动关麦（橙灯灭）
+    case sleeping                   // 锁屏/休眠/屏保：已自动关麦
+    case missingCredentials         // 豆包 API Key 未配置
+    case missingMicPermission       // 麦克风未授权
+    case error(String)              // 识别或连接异常
+
+    var statusText: String {
+        switch self {
+        case .standby: return "待命中"
+        case .writing: return "正在书写"
+        case .paused: return "已暂停"
+        case .inactiveInputSource: return "未切到随声"
+        case .sleeping: return "已休眠"
+        case .missingCredentials: return "未填写 API Key"
+        case .missingMicPermission: return "需要麦克风权限"
+        case .error(let msg): return "异常：\(msg)"
+        }
+    }
+}
+
+/// 核心调度器：把 麦克风 + VAD + 自动切换输入法 + 豆包流式识别 + 手动优先 串成一个闭环
+final class SessionCoordinator: ObservableObject {
+    static let shared = SessionCoordinator()
+
+    @Published private(set) var state: SuiShengState = .standby
+    @Published private(set) var isPaused: Bool = false
+    @Published private(set) var noCursorFlashCount: Int = 0
+
+    private let config = AppConfig.shared
+    private let mic = MicCapture()
+    private let vad = VoiceActivityDetector()
+    private let doubao = DoubaoClient()
+    private let inputSource = InputSourceManager.shared
+
+    private enum WriteEngine {
+        case imk
+        case directUnicode
+    }
+
+    private weak var activeController: SuiShengInputController?
+    private let audioLock = NSLock()
+    private var isStreamingAudio = false
+    private var sessionActive = false
+    private var isFinishingSession = false
+    private var shouldRestoreOnFinish = false
+    private var waitingForActivation = false
+    private var isSystemSleeping = false
+    private var isInternalRebinding = false
+    private var currentWriteEngine: WriteEngine = .imk
+    private var hasPromptedMissingAX = false
+    private var lastNoControllerLogTime: Date = .distantPast
+    private var lastRebindAttemptTime: Date = .distantPast
+    private var activationTimer: DispatchWorkItem?
+    private var idleTimer: DispatchWorkItem?
+    private var finishFallbackTimer: DispatchWorkItem?
+    private var globalKeyMonitor: Any?
+    private var audioSendBuffer = Data()
+    private var cancellables = Set<AnyCancellable>()
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+
+    /// 每 200ms 发一次音频包（16kHz * 2B * 0.2s = 6400 bytes，豆包 2.0 推荐包长）
+    private let sendChunkBytes = 6400
+
+    private init() {
+        bindCallbacks()
+        observeConfig()
+    }
+
+    func start() {
+        config.ensureEnvFileExists()
+        HotKeyManager.shared.onTogglePause = { [weak self] in
+            self?.togglePause()
+        }
+        HotKeyManager.shared.registerDefaultHotKey()
+        observeSystemAndInputSource()
+        installGlobalKeyMonitor()
+
+        AppLog.shared.info("Core", "start v0.3.0 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        refreshListeningState()
+    }
+
+    func stop() {
+        if let monitor = globalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalKeyMonitor = nil
+        }
+        removeSystemObservers()
+        endVoiceSession(restoreInputSource: false, refreshAfter: false)
+        mic.stop()
+        HotKeyManager.shared.unregister()
+    }
+
+    func togglePause() {
+        isPaused.toggle()
+        if isPaused {
+            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            mic.stop()
+            updateState(.paused)
+        } else {
+            refreshListeningState()
+        }
+    }
+
+    /// 菜单栏一键切到随声输入法并开始聆听
+    func activateSuiShengInputSource() {
+        isPaused = false
+        _ = inputSource.switchToSuiSheng()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            self.refreshListeningState()
+        }
+    }
+
+    func selectMicrophone(uid: String) {
+        config.selectedMicrophoneUID = uid
+        if mic.isRunning && !isPaused && !isSystemSleeping && inputSource.isSuiShengSelected() {
+            mic.start(preferredDeviceUID: uid)
+        }
+    }
+
+    func refreshListeningState() {
+        if isSystemSleeping {
+            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            mic.stop()
+            updateState(.sleeping)
+            return
+        }
+
+        guard !isPaused else {
+            mic.stop()
+            updateState(.paused)
+            return
+        }
+
+        guard MicCapture.authorizationStatus() == .authorized else {
+            mic.stop()
+            updateState(.missingMicPermission)
+            return
+        }
+
+        // 核心规则：只有在「随声输入法」被选中时才开麦；切到任何其他输入法立即关麦（橙灯熄灭）
+        guard inputSource.isSuiShengSelected() else {
+            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            mic.stop()
+            updateState(.inactiveInputSource)
+            return
+        }
+
+        guard config.hasCredentials else {
+            mic.stop()
+            updateState(.missingCredentials)
+            return
+        }
+
+        if !mic.isRunning {
+            vad.reset()
+            mic.start(preferredDeviceUID: config.selectedMicrophoneUID)
+        }
+
+        if !sessionActive {
+            updateState(.standby)
+        }
+    }
+
+    // MARK: - 系统休眠/锁屏/屏保 & 输入法切换监听
+
+    private func observeSystemAndInputSource() {
+        removeSystemObservers()
+        let dnc = DistributedNotificationCenter.default()
+        let ws = NSWorkspace.shared.notificationCenter
+
+        // 1. 系统输入法切换（切走即关麦，切回即开麦）
+        let tisNote = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        distributedObservers.append(
+            dnc.addObserver(forName: tisNote, object: nil, queue: .main) { [weak self] _ in
+                self?.handleInputSourceChanged()
+            }
+        )
+
+        // 2. 锁屏 / 解锁 & 屏保启动 / 结束
+        for lockName in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
+            distributedObservers.append(
+                dnc.addObserver(forName: Notification.Name(lockName), object: nil, queue: .main) { [weak self] _ in
+                    self?.handleSystemSleep()
+                }
+            )
+        }
+        for unlockName in ["com.apple.screenIsUnlocked", "com.apple.screensaver.didstop"] {
+            distributedObservers.append(
+                dnc.addObserver(forName: Notification.Name(unlockName), object: nil, queue: .main) { [weak self] _ in
+                    self?.handleSystemWake()
+                }
+            )
+        }
+
+        // 3. 系统睡眠 / 息屏 / 唤醒
+        for sleepNote in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+            workspaceObservers.append(
+                ws.addObserver(forName: sleepNote, object: nil, queue: .main) { [weak self] _ in
+                    self?.handleSystemSleep()
+                }
+            )
+        }
+        for wakeNote in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            workspaceObservers.append(
+                ws.addObserver(forName: wakeNote, object: nil, queue: .main) { [weak self] _ in
+                    self?.handleSystemWake()
+                }
+            )
+        }
+    }
+
+    private func removeSystemObservers() {
+        let dnc = DistributedNotificationCenter.default()
+        for obs in distributedObservers { dnc.removeObserver(obs) }
+        distributedObservers.removeAll()
+
+        let ws = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { ws.removeObserver(obs) }
+        workspaceObservers.removeAll()
+    }
+
+    private func handleInputSourceChanged() {
+        // 内部 30ms 重绑期间忽略输入法切换通知，保持麦克风不断开
+        if isInternalRebinding { return }
+
+        if inputSource.isSuiShengSelected() {
+            AppLog.shared.info("Core", "input source -> SuiSheng")
+            refreshListeningState()
+        } else {
+            // 记住当前用户正在使用的非随声输入法，方便在随声里手动打字时切回
+            inputSource.rememberCurrentIfNotSuiSheng()
+            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            mic.stop()
+            if !isPaused && !isSystemSleeping {
+                updateState(.inactiveInputSource)
+            }
+        }
+    }
+
+    private func handleSystemSleep() {
+        isSystemSleeping = true
+        endVoiceSession(restoreInputSource: false, refreshAfter: false)
+        mic.stop()
+        updateState(.sleeping)
+    }
+
+    private func handleSystemWake() {
+        isSystemSleeping = false
+        // 唤醒后稍微延迟 0.3s 等音频硬件就绪再恢复
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.refreshListeningState()
+        }
+    }
+
+    // MARK: - 来自 InputController 的回调
+
+    /// 在 DirectTextWriter 模式下监听用户真实按键（合成按键已通过 tag 100% 排除，不记录按键内容）
+    private func installGlobalKeyMonitor() {
+        if let monitor = globalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.sessionActive, self.currentWriteEngine == .directUnicode else { return }
+            if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DirectTextWriter.syntheticEventTag {
+                return
+            }
+            let keyCode = event.keyCode
+            if keyCode == 36 || keyCode == 76 {
+                DirectTextWriter.shared.commitInPlaceOnUserKey()
+                self.userPressedReturn()
+                return
+            }
+            let nonTyping: Set<UInt16> = [48, 51, 53, 115, 116, 117, 119, 121, 123, 124, 125, 126]
+            if nonTyping.contains(keyCode) {
+                DirectTextWriter.shared.commitInPlaceOnUserKey()
+                return
+            }
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+            if mods.isEmpty, let chars = event.charactersIgnoringModifiers, !chars.isEmpty,
+               chars.unicodeScalars.contains(where: { $0.value >= 0x20 && $0.value != 0x7F }) {
+                DirectTextWriter.shared.commitInPlaceOnUserKey()
+                self.userStartedManualTyping()
+            }
+        }
+    }
+
+    func controllerDidActivate(_ controller: SuiShengInputController) {
+        DispatchQueue.main.async {
+            AppLog.shared.info("IMK", "controllerDidActivate waiting=\(self.waitingForActivation)")
+            self.activeController = controller
+            if self.waitingForActivation {
+                self.waitingForActivation = false
+                self.activationTimer?.cancel()
+                self.activationTimer = nil
+                self.beginDoubaoStream(engine: .imk)
+            }
+        }
+    }
+
+    func controllerDidDeactivate(_ controller: SuiShengInputController) {
+        DispatchQueue.main.async {
+            AppLog.shared.info("IMK", "controllerDidDeactivate sessionActive=\(self.sessionActive)")
+            if self.activeController === controller {
+                self.activeController = nil
+                if self.sessionActive {
+                    self.endVoiceSession(restoreInputSource: false)
+                }
+            }
+        }
+    }
+
+    func userPressedReturn() {
+        DispatchQueue.main.async {
+            // 回车已把当前句定稿并发送；重置静默计时器，光标仍在输入框里，用户可继续说下一条
+            if self.sessionActive {
+                self.resetIdleTimer()
+            }
+        }
+    }
+
+    func userStartedManualTyping() {
+        DispatchQueue.main.async {
+            // 手动优先：用户真的开始敲键盘打字时，结束语音会话并切回原拼音输入法
+            if self.sessionActive || self.waitingForActivation {
+                self.endVoiceSession(restoreInputSource: true)
+            } else {
+                self.inputSource.restorePreviousSource()
+            }
+        }
+    }
+
+    // MARK: - 内部绑定
+
+    private func observeConfig() {
+        config.$vadSensitivity
+            .sink { [weak self] val in self?.vad.sensitivity = val }
+            .store(in: &cancellables)
+
+        config.$apiKey
+            .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshListeningState() }
+            .store(in: &cancellables)
+    }
+
+    private func bindCallbacks() {
+        mic.onPCMFrame = { [weak self] frame in
+            self?.handleAudioFrame(frame)
+        }
+        mic.onError = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.updateState(.error(msg))
+            }
+        }
+
+        doubao.onTranscriptUpdate = { [weak self] newlyDefinite, partial in
+            DispatchQueue.main.async {
+                guard let self, (self.sessionActive || self.isFinishingSession) else { return }
+                if self.currentWriteEngine == .imk, let ctrl = self.activeController {
+                    for sentence in newlyDefinite {
+                        ctrl.commitText(sentence)
+                    }
+                    ctrl.updateMarkedText(partial)
+                } else {
+                    DirectTextWriter.shared.applyTranscript(newlyDefinite: newlyDefinite, partial: partial)
+                }
+            }
+        }
+
+        doubao.onSessionFinished = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.finishFallbackTimer?.cancel()
+                self.finishFallbackTimer = nil
+                if self.currentWriteEngine == .imk {
+                    self.activeController?.commitMarkedTextIfNeeded()
+                } else {
+                    DirectTextWriter.shared.commitInPlaceOnUserKey()
+                }
+                let restore = self.shouldRestoreOnFinish
+                self.shouldRestoreOnFinish = false
+                self.sessionActive = false
+                self.isFinishingSession = false
+                self.setStreamingAudio(false)
+                if restore {
+                    self.inputSource.restorePreviousSource()
+                }
+                self.refreshListeningState()
+            }
+        }
+
+        doubao.onError = { [weak self] msg in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.finishFallbackTimer?.cancel()
+                self.finishFallbackTimer = nil
+                if self.currentWriteEngine == .imk {
+                    self.activeController?.commitMarkedTextIfNeeded()
+                } else {
+                    DirectTextWriter.shared.commitInPlaceOnUserKey()
+                }
+                let restore = self.shouldRestoreOnFinish
+                self.shouldRestoreOnFinish = false
+                self.sessionActive = false
+                self.isFinishingSession = false
+                self.waitingForActivation = false
+                self.setStreamingAudio(false)
+                if restore {
+                    self.inputSource.restorePreviousSource()
+                }
+                self.updateState(.error(msg))
+                // 3 秒后自动恢复待命，不卡死在错误态
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                    if case .error = self.state {
+                        self.refreshListeningState()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 音频帧与会话流转
+
+    private func handleAudioFrame(_ frame: Data) {
+        let speaking = vad.process(pcm16: frame)
+
+        var chunkToSend: Data?
+        var currentlyStreaming = false
+        audioLock.lock()
+        currentlyStreaming = isStreamingAudio
+        if currentlyStreaming {
+            audioSendBuffer.append(frame)
+            if audioSendBuffer.count >= sendChunkBytes {
+                chunkToSend = audioSendBuffer
+                audioSendBuffer.removeAll(keepingCapacity: true)
+            }
+        }
+        audioLock.unlock()
+
+        if currentlyStreaming {
+            if let chunk = chunkToSend {
+                doubao.sendAudio(chunk)
+            }
+            if speaking {
+                DispatchQueue.main.async { self.resetIdleTimer() }
+            }
+            return
+        }
+
+        // 未在会话中：检测到人声时尝试启动
+        guard speaking else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.tryStartSessionOnSpeech()
+        }
+    }
+
+    private func tryStartSessionOnSpeech() {
+        guard !isPaused, !isSystemSleeping, !sessionActive, !waitingForActivation else { return }
+        guard inputSource.isSuiShengSelected() else { return }
+        guard config.hasCredentials else {
+            updateState(.missingCredentials)
+            return
+        }
+
+        // 情况 A：IMK 输入法通道已连接（光标已在输入框里）
+        if activeController != nil {
+            if recentRealKeyIdle() < 0.35 {
+                logThrottled("speech skipped: real keyDown active")
+                return
+            }
+            AppLog.shared.info("Session", "speech detected -> IMK controller ready, begin stream")
+            beginDoubaoStream(engine: .imk)
+            return
+        }
+
+        let axOK = AutoFocusManager.shared.isAccessibilityGranted()
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"
+
+        // 情况 B：IMK 尚未连接（例如 Electron / Antigravity / 微信长期运行缓存了旧端口），但辅助功能已开启
+        if axOK {
+            // B1. 光标其实已经在可编辑输入框里 -> 0 等待，直接用 DirectUnicode 引擎开始实时书写！
+            if AutoFocusManager.shared.isFocusedElementEditable() {
+                if recentRealKeyIdle() < 0.35 { return }
+                AppLog.shared.info("Session", "speech detected -> AX confirmed editable focus in \(frontBundle), begin DirectUnicode stream")
+                beginDoubaoStream(engine: .directUnicode)
+                return
+            }
+
+            // B2. 当前没光标 -> 若开启了「自动进入输入框」，自动聚焦悬停框 / 当前窗口 / 屏幕最上层可见窗口的输入框
+            guard config.autoFocusInputBox else {
+                noCursorFlashCount += 1
+                return
+            }
+            if isUserRecentlyOperatingHardware(within: 0.45) {
+                logThrottled("speech skipped (no cursor): recent mouse/key activity")
+                return
+            }
+            let now = Date()
+            guard now.timeIntervalSince(lastRebindAttemptTime) >= 1.2 else { return }
+            lastRebindAttemptTime = now
+
+            let focused = AutoFocusManager.shared.focusBestInputInFrontmostWindow()
+            AppLog.shared.info("Session", "speech (no cursor) frontApp=\(frontBundle) autoFocused=\(focused)")
+            guard focused else {
+                noCursorFlashCount += 1
+                return
+            }
+
+            // 等待 110ms 让目标窗口完成聚焦：如果 IMK 激活了就走 IMK，否则只要确认输入框已聚焦就无缝走 DirectUnicode！
+            waitingForActivation = true
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.waitingForActivation else { return }
+                self.waitingForActivation = false
+                if self.activeController != nil {
+                    self.beginDoubaoStream(engine: .imk)
+                } else if AutoFocusManager.shared.isFocusedElementEditable() || AutoFocusManager.shared.didClickKnownChatComposer {
+                    AppLog.shared.info("Session", "focus settled -> begin DirectUnicode stream in \(frontBundle)")
+                    self.beginDoubaoStream(engine: .directUnicode)
+                } else {
+                    AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
+                    self.noCursorFlashCount += 1
+                }
+            }
+            activationTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: work)
+            return
+        }
+
+        // 情况 C：辅助功能尚未开启（axOK == false）且 IMK 尚未绑定
+        if isUserRecentlyOperatingHardware(within: 0.45) { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastRebindAttemptTime) >= 2.0 else { return }
+        lastRebindAttemptTime = now
+
+        AppLog.shared.warn("Session", "speech in \(frontBundle) with activeController=nil & axGranted=false -> trying IMK rebind")
+        waitingForActivation = true
+        isInternalRebinding = true
+        inputSource.bounceToForceActivation { [weak self] in
+            self?.isInternalRebinding = false
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.waitingForActivation else { return }
+            self.waitingForActivation = false
+            self.noCursorFlashCount += 1
+            // 本次运行只主动弹一次「权限」页提醒用户把辅助功能勾上，避免静默失败不知原因
+            if !self.hasPromptedMissingAX {
+                self.hasPromptedMissingAX = true
+                AppLog.shared.warn("Session", "IMK rebind did not activate without AX -> opening Permissions tab once")
+                AppDelegate.shared?.showSettings(tab: .permissions)
+            }
+        }
+        activationTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
+    }
+
+    private func logThrottled(_ message: String) {
+        let now = Date()
+        if now.timeIntervalSince(lastNoControllerLogTime) >= 1.5 {
+            lastNoControllerLogTime = now
+            AppLog.shared.info("Session", message)
+        }
+    }
+
+    private func beginDoubaoStream(engine: WriteEngine) {
+        guard !sessionActive else { return }
+        currentWriteEngine = engine
+        if engine == .directUnicode {
+            DirectTextWriter.shared.resetSession()
+        }
+        AppLog.shared.info("Session", "beginDoubaoStream engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
+        finishFallbackTimer?.cancel()
+        finishFallbackTimer = nil
+        sessionActive = true
+        isFinishingSession = false
+        setStreamingAudio(true, clearBuffer: true)
+        updateState(.writing)
+
+        doubao.connect(using: config)
+        let preRoll = mic.consumePreRoll()
+        if !preRoll.isEmpty {
+            doubao.sendAudio(preRoll)
+        }
+        resetIdleTimer()
+    }
+
+    private func endVoiceSession(restoreInputSource: Bool, refreshAfter: Bool = true) {
+        waitingForActivation = false
+        activationTimer?.cancel()
+        activationTimer = nil
+        idleTimer?.cancel()
+        idleTimer = nil
+
+        if sessionActive {
+            let remaining = drainAudioBufferAndStopStreaming()
+            if !remaining.isEmpty {
+                doubao.sendAudio(remaining)
+            }
+            sessionActive = false
+            isFinishingSession = true
+            shouldRestoreOnFinish = restoreInputSource
+            doubao.finishAudio()
+
+            // 等待服务端返回最后一包定稿（最多 1.2 秒），超时则兜底定稿
+            let fallback = DispatchWorkItem { [weak self] in
+                guard let self, self.isFinishingSession else { return }
+                self.isFinishingSession = false
+                let restore = self.shouldRestoreOnFinish
+                self.shouldRestoreOnFinish = false
+                if self.currentWriteEngine == .imk {
+                    self.activeController?.commitMarkedTextIfNeeded()
+                } else {
+                    DirectTextWriter.shared.commitInPlaceOnUserKey()
+                }
+                self.doubao.disconnect()
+                if restore {
+                    self.inputSource.restorePreviousSource()
+                }
+                if refreshAfter {
+                    self.refreshListeningState()
+                }
+            }
+            finishFallbackTimer = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: fallback)
+            return
+        }
+
+        if restoreInputSource {
+            inputSource.restorePreviousSource()
+        }
+        if refreshAfter {
+            refreshListeningState()
+        }
+    }
+
+    private func setStreamingAudio(_ streaming: Bool, clearBuffer: Bool = false) {
+        audioLock.lock()
+        isStreamingAudio = streaming
+        if clearBuffer {
+            audioSendBuffer.removeAll(keepingCapacity: true)
+        }
+        audioLock.unlock()
+    }
+
+    private func drainAudioBufferAndStopStreaming() -> Data {
+        audioLock.lock()
+        isStreamingAudio = false
+        let remaining = audioSendBuffer
+        audioSendBuffer.removeAll(keepingCapacity: true)
+        audioLock.unlock()
+        return remaining
+    }
+
+    private func resetIdleTimer() {
+        idleTimer?.cancel()
+        let timeout = max(2.0, config.idleReturnSeconds)
+        let work = DispatchWorkItem { [weak self] in
+            // 安静超时：断开豆包连接省钱，不切走输入法避免来回跳动
+            self?.endVoiceSession(restoreInputSource: false)
+        }
+        idleTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+    }
+
+    /// 距离用户本人真实按键的空闲秒数（已排除 DirectTextWriter 的合成按键）
+    private func recentRealKeyIdle() -> Double {
+        if Date().timeIntervalSince(DirectTextWriter.shared.lastSyntheticKeyTime) < 0.35 {
+            return 999.0
+        }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    }
+
+    private func isUserRecentlyOperatingHardware(within seconds: Double) -> Bool {
+        let keyIdle = recentRealKeyIdle()
+        // 如果刚刚是程序自己发出的自动点框操作，不要把那次鼠标事件当成用户手动操作
+        let syntheticAge = Date().timeIntervalSince(AutoFocusManager.shared.lastSyntheticActionTime)
+        if syntheticAge < 0.4 {
+            return keyIdle < seconds
+        }
+        let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
+        let mouseDownIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        return min(keyIdle, min(mouseMoveIdle, mouseDownIdle)) < seconds
+    }
+
+    private func updateState(_ newState: SuiShengState) {
+        let apply = {
+            if self.state != newState {
+                AppLog.shared.info("State", "\(self.state.statusText) -> \(newState.statusText)")
+                self.state = newState
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async { apply() }
+        }
+    }
+}
