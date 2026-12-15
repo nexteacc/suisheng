@@ -80,11 +80,69 @@ withUnsafeBytes(of: &totalLen) { icnsFile.append(contentsOf: $0) }
 icnsFile.append(icnsBody)
 try! icnsFile.write(to: URL(fileURLWithPath: "\(outDir)/AppIcon.icns"))
 
-// 输入法菜单与光标切换气泡图标：必须以 Template 结尾且使用纯黑 + Alpha，macOS 才会在深色模式自动反白
-let menu1 = bitmap(16) { s in drawGlyph(in: NSRect(x: 1, y: 2, width: s - 2, height: s - 4), color: .black, cursorColor: .black) }
-let menu2 = bitmap(32) { s in drawGlyph(in: NSRect(x: 2, y: 4, width: s - 4, height: s - 8), color: .black, cursorColor: .black) }
-menu1.size = NSSize(width: 16, height: 16)
-menu2.size = NSSize(width: 16, height: 16)
-let tiff = NSBitmapImageRep.tiffRepresentationOfImageReps(in: [menu1, menu2], using: .none, factor: 0)!
-try! tiff.write(to: URL(fileURLWithPath: "\(outDir)/MenuIconTemplate.tiff"))
+// 输入法菜单与光标胶囊图标（16x16 矢量 PDF，纯黑圆角方块 + 镂空声波光标，对标系统 [A] 与豆包矢量 PDF 规范）
+// macOS TextInputMenuAgent 与 CursorUIViewService 会自动将单色黑矢量 PDF 识别为模板遮罩：
+// 深色顶栏与绿色光标胶囊内自动反白，浅色下拉菜单内保持纯黑。
+func writeMenuTemplatePDF(to path: String) {
+    var mediaBox = CGRect(x: 0, y: 0, width: 16, height: 16)
+    let url = URL(fileURLWithPath: path) as CFURL
+    guard let pdfCtx = CGContext(url, mediaBox: &mediaBox, nil) else { return }
+
+    pdfCtx.beginPDFPage(nil)
+    let nsCtx = NSGraphicsContext(cgContext: pdfCtx, flipped: false)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = nsCtx
+
+    let combined = NSBezierPath()
+    combined.windingRule = .evenOdd
+
+    // 外层圆角徽章（与系统 [A] 输入法图标同尺寸 15x13.5 居中）
+    let badgeRect = NSRect(x: 0.75, y: 1.25, width: 14.5, height: 13.5)
+    combined.appendRoundedRect(badgeRect, xRadius: 3.2, yRadius: 3.2)
+
+    // 内层镂空：3 根声波竖条 + 右侧文字光标竖线
+    let bars: [(x: CGFloat, h: CGFloat)] = [
+        (3.1, 4.2),
+        (5.6, 7.6),
+        (8.1, 5.4)
+    ]
+    let barW: CGFloat = 1.45
+    for bar in bars {
+        let r = NSRect(x: bar.x, y: 8.0 - bar.h / 2.0, width: barW, height: bar.h)
+        combined.appendRoundedRect(r, xRadius: barW / 2.0, yRadius: barW / 2.0)
+    }
+
+    // 右侧 I 形光标（单一闭合 12 顶点多边形，零自交，确保 evenOdd 镂空干净锋利）
+    let cx: CGFloat = 11.5
+    let hs: CGFloat = 0.62   // 竖干半宽
+    let hw: CGFloat = 1.55   // 上下横杠半宽
+    let top: CGFloat = 11.8
+    let tIn: CGFloat = 10.7
+    let bIn: CGFloat = 5.3
+    let bot: CGFloat = 4.2
+    let cursorPoly = NSBezierPath()
+    cursorPoly.move(to: NSPoint(x: cx - hw, y: top))
+    cursorPoly.line(to: NSPoint(x: cx + hw, y: top))
+    cursorPoly.line(to: NSPoint(x: cx + hw, y: tIn))
+    cursorPoly.line(to: NSPoint(x: cx + hs, y: tIn))
+    cursorPoly.line(to: NSPoint(x: cx + hs, y: bIn))
+    cursorPoly.line(to: NSPoint(x: cx + hw, y: bIn))
+    cursorPoly.line(to: NSPoint(x: cx + hw, y: bot))
+    cursorPoly.line(to: NSPoint(x: cx - hw, y: bot))
+    cursorPoly.line(to: NSPoint(x: cx - hw, y: bIn))
+    cursorPoly.line(to: NSPoint(x: cx - hs, y: bIn))
+    cursorPoly.line(to: NSPoint(x: cx - hs, y: tIn))
+    cursorPoly.line(to: NSPoint(x: cx - hw, y: tIn))
+    cursorPoly.close()
+    combined.append(cursorPoly)
+
+    NSColor.black.setFill()
+    combined.fill()
+
+    NSGraphicsContext.restoreGraphicsState()
+    pdfCtx.endPDFPage()
+    pdfCtx.closePDF()
+}
+
+writeMenuTemplatePDF(to: "\(outDir)/MenuIconTemplate.pdf")
 print("icons -> \(outDir)")

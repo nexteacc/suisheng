@@ -17,9 +17,9 @@ mkdir -p "$DEST"
 rm -rf "$DEST/SuiSheng.app"
 cp -R build/SuiSheng.app "$DEST/"
 
-# 刷新 LaunchServices 与 IMKLaunchAgent，避免已打开的应用持有旧输入法失效端口
+# 刷新 LaunchServices、IMKLaunchAgent、顶栏输入法图标与光标切换胶囊缓存
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST/SuiSheng.app" 2>/dev/null || true
-killall IMKLaunchAgent 2>/dev/null || true
+killall IMKLaunchAgent TextInputMenuAgent CursorUIViewService 2>/dev/null || true
 sleep 0.3
 
 mkdir -p "$SUPPORT"
