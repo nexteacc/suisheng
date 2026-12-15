@@ -64,6 +64,7 @@ final class SessionCoordinator: ObservableObject {
     private var activationTimer: DispatchWorkItem?
     private var idleTimer: DispatchWorkItem?
     private var finishFallbackTimer: DispatchWorkItem?
+    private var inputSourceDebounceTimer: DispatchWorkItem?
     private var globalKeyMonitor: Any?
     private var audioSendBuffer = Data()
     private var cancellables = Set<AnyCancellable>()
@@ -87,7 +88,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.0 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.1 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
     }
 
@@ -124,8 +125,8 @@ final class SessionCoordinator: ObservableObject {
 
     func selectMicrophone(uid: String) {
         config.selectedMicrophoneUID = uid
-        if mic.isRunning && !isPaused && !isSystemSleeping && inputSource.isSuiShengSelected() {
-            mic.start(preferredDeviceUID: uid)
+        if !isPaused && !isSystemSleeping && inputSource.isSuiShengSelected() {
+            mic.ensureRunning(preferredDeviceUID: uid, forceRestart: true)
         }
     }
 
@@ -163,10 +164,8 @@ final class SessionCoordinator: ObservableObject {
             return
         }
 
-        if !mic.isRunning {
-            vad.reset()
-            mic.start(preferredDeviceUID: config.selectedMicrophoneUID)
-        }
+        // 由音频串行队列幂等保证开麦，彻底消除 stop/start 异步交错竞态
+        mic.ensureRunning(preferredDeviceUID: config.selectedMicrophoneUID)
 
         if !sessionActive {
             updateState(.standby)
@@ -235,18 +234,28 @@ final class SessionCoordinator: ObservableObject {
         // 内部 30ms 重绑期间忽略输入法切换通知，保持麦克风不断开
         if isInternalRebinding { return }
 
-        if inputSource.isSuiShengSelected() {
-            AppLog.shared.info("Core", "input source -> SuiSheng")
-            refreshListeningState()
-        } else {
-            // 记住当前用户正在使用的非随声输入法，方便在随声里手动打字时切回
-            inputSource.rememberCurrentIfNotSuiSheng()
-            endVoiceSession(restoreInputSource: false, refreshAfter: false)
-            mic.stop()
-            if !isPaused && !isSystemSleeping {
-                updateState(.inactiveInputSource)
+        // 延迟 80ms 防抖后再读取 TISCopyCurrentKeyboardInputSource()，
+        // 避免系统通知瞬间的旧缓存值以及 50ms 内连发 4 条通知导致的麦克风开关错乱
+        inputSourceDebounceTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isInternalRebinding else { return }
+            if self.inputSource.isSuiShengSelected() {
+                AppLog.shared.info("Core", "input source settled -> SuiSheng (mic ON)")
+                self.vad.reset()
+                self.refreshListeningState()
+            } else {
+                let currentID = self.inputSource.currentInputSourceID() ?? "unknown"
+                AppLog.shared.info("Core", "input source settled -> \(currentID) (mic OFF)")
+                self.inputSource.rememberCurrentIfNotSuiSheng()
+                self.endVoiceSession(restoreInputSource: false, refreshAfter: false)
+                self.mic.stop()
+                if !self.isPaused && !self.isSystemSleeping {
+                    self.updateState(.inactiveInputSource)
+                }
             }
         }
+        inputSourceDebounceTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
     private func handleSystemSleep() {

@@ -9,7 +9,7 @@ MODCACHE=/tmp/suisheng-module-cache
 mkdir -p build "$MODCACHE"
 export CLANG_MODULE_CACHE_PATH="$MODCACHE"
 
-if [ ! -f build/icons/AppIcon.icns ] || [ ! -f build/icons/MenuIcon.tiff ] || [ scripts/make_icon.swift -nt build/icons/AppIcon.icns ]; then
+if [ ! -f build/icons/AppIcon.icns ] || [ ! -f build/icons/MenuIconTemplate.tiff ] || [ scripts/make_icon.swift -nt build/icons/MenuIconTemplate.tiff ]; then
   echo "==> 生成图标"
   swift -module-cache-path "$MODCACHE" scripts/make_icon.swift build/icons
 fi
@@ -30,7 +30,7 @@ swiftc -swift-version 5 -O \
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp -R Resources/*.lproj "$APP/Contents/Resources/"
 cp build/icons/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-cp build/icons/MenuIcon.tiff "$APP/Contents/Resources/MenuIcon.tiff"
+cp build/icons/MenuIconTemplate.tiff "$APP/Contents/Resources/MenuIconTemplate.tiff"
 cp suisheng.env.example "$APP/Contents/Resources/suisheng.env.example"
 
 echo "==> 签名（本机临时签名）"

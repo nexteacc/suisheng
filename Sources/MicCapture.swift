@@ -22,6 +22,7 @@ final class MicCapture {
     private var pcmAccumulator = Data()
     private var preRollBuffer = Data()
     private var loggedFirstFrame = false
+    private var activeDeviceUID: String = ""
     private(set) var isRunning = false
 
     /// 300ms @ 16kHz * 2 bytes = 9600 bytes
@@ -118,32 +119,46 @@ final class MicCapture {
         return value as String
     }
 
-    func start(preferredDeviceUID: String = "") {
+    /// 在音频串行队列内幂等确保麦克风已启动（解决主线程读旧 isRunning 导致的开关错位竞态）
+    func ensureRunning(preferredDeviceUID: String = "", forceRestart: Bool = false) {
         audioQueue.async { [weak self] in
             guard let self else { return }
-            self.stopLocked()
-
-            guard Self.authorizationStatus() == .authorized else {
-                self.onError?("尚未获得麦克风权限")
+            if self.isRunning && !forceRestart && self.activeDeviceUID == preferredDeviceUID {
                 return
             }
+            self.startLocked(preferredDeviceUID: preferredDeviceUID)
+        }
+    }
 
-            let inputNode = self.engine.inputNode
+    func start(preferredDeviceUID: String = "") {
+        ensureRunning(preferredDeviceUID: preferredDeviceUID, forceRestart: true)
+    }
 
-            // 如果用户指定了特定麦克风，尝试绑定到 inputNode 的 AudioUnit
-            if !preferredDeviceUID.isEmpty,
-               let device = Self.listInputDevices().first(where: { $0.uid == preferredDeviceUID }),
-               let audioUnit = inputNode.audioUnit {
-                var devID = device.id
-                AudioUnitSetProperty(
-                    audioUnit,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &devID,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-            }
+    private func startLocked(preferredDeviceUID: String) {
+        self.stopLocked()
+
+        guard Self.authorizationStatus() == .authorized else {
+            self.onError?("尚未获得麦克风权限")
+            return
+        }
+
+        let inputNode = self.engine.inputNode
+        self.activeDeviceUID = preferredDeviceUID
+
+        // 如果用户指定了特定麦克风，尝试绑定到 inputNode 的 AudioUnit
+        if !preferredDeviceUID.isEmpty,
+           let device = Self.listInputDevices().first(where: { $0.uid == preferredDeviceUID }),
+           let audioUnit = inputNode.audioUnit {
+            var devID = device.id
+            AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &devID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+        }
 
             // 注：在部分 Intel Mac 上无播放节点直接开 setVoiceProcessingEnabled(true) 会导致回调全 0 静音，
             // 因此采用最稳定的原生 AVAudioEngine 采集路径，确保任何机型都能稳定拿到真实语音。
@@ -178,7 +193,6 @@ final class MicCapture {
                 AppLog.shared.error("Mic", "start failed: \(error.localizedDescription)")
                 self.onError?("启动麦克风失败：\(error.localizedDescription)")
             }
-        }
     }
 
     func stop() {
@@ -202,6 +216,7 @@ final class MicCapture {
             engine.stop()
             engine.reset()
             isRunning = false
+            AppLog.shared.info("Mic", "stopped")
         }
         converter = nil
         pcmAccumulator.removeAll()

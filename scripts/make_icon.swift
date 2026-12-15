@@ -80,11 +80,11 @@ withUnsafeBytes(of: &totalLen) { icnsFile.append(contentsOf: $0) }
 icnsFile.append(icnsBody)
 try! icnsFile.write(to: URL(fileURLWithPath: "\(outDir)/AppIcon.icns"))
 
-// 输入法菜单图标：黑色模板图，16pt，带 @2x
+// 输入法菜单与光标切换气泡图标：必须以 Template 结尾且使用纯黑 + Alpha，macOS 才会在深色模式自动反白
 let menu1 = bitmap(16) { s in drawGlyph(in: NSRect(x: 1, y: 2, width: s - 2, height: s - 4), color: .black, cursorColor: .black) }
 let menu2 = bitmap(32) { s in drawGlyph(in: NSRect(x: 2, y: 4, width: s - 4, height: s - 8), color: .black, cursorColor: .black) }
 menu1.size = NSSize(width: 16, height: 16)
 menu2.size = NSSize(width: 16, height: 16)
 let tiff = NSBitmapImageRep.tiffRepresentationOfImageReps(in: [menu1, menu2], using: .none, factor: 0)!
-try! tiff.write(to: URL(fileURLWithPath: "\(outDir)/MenuIcon.tiff"))
+try! tiff.write(to: URL(fileURLWithPath: "\(outDir)/MenuIconTemplate.tiff"))
 print("icons -> \(outDir)")

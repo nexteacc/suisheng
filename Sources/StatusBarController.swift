@@ -92,7 +92,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             switch mode {
             case .standby:
                 baseHeights = [0.30, 0.55, 0.85, 0.55, 0.35]
-                color = .labelColor
+                // Apple 规范：isTemplate = true 的图像必须只用纯黑 + Alpha 通道，由系统在深浅模式自动着色反白
+                color = .black
             case .writing(let phase):
                 let wave: [[CGFloat]] = [
                     [0.35, 0.70, 0.95, 0.60, 0.45],
@@ -104,7 +105,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 color = NSColor(calibratedRed: 0.16, green: 0.72, blue: 0.38, alpha: 1.0)
             case .paused:
                 baseHeights = [0.30, 0.55, 0.85, 0.55, 0.35]
-                color = .secondaryLabelColor
+                color = NSColor.black.withAlphaComponent(0.45)
                 drawSlash = true
             case .warning, .flashAmber:
                 baseHeights = [0.30, 0.55, 0.85, 0.55, 0.35]
@@ -146,7 +147,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 slash.lineCapStyle = .round
                 slash.move(to: NSPoint(x: 2.0, y: 2.5))
                 slash.line(to: NSPoint(x: rect.width - 2.0, y: rect.height - 2.5))
-                NSColor.secondaryLabelColor.setStroke()
+                NSColor.black.withAlphaComponent(0.85).setStroke()
                 slash.stroke()
             }
 
