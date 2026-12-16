@@ -17,6 +17,8 @@ final class SystemAudioTap {
     private var sourceFormat: AVAudioFormat?
     private let targetFormat: AVAudioFormat
     private var loggedFirstRef = false
+    private var loggedFirstNonZeroRef = false
+    private var ioCallbackCount = 0
     private(set) var isRunning = false
     private(set) var lastError: String?
 
@@ -117,7 +119,8 @@ final class SystemAudioTap {
         }
         self.tapID = newTapID
 
-        // 2. 读取 Tap 实际流格式
+        // 2. 读取官方 Tap UID 与实际流格式
+        let tapUID = Self.tapUID(for: newTapID) ?? tapDesc.uuid.uuidString
         var asbd = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         var fmtAddr = AudioObjectPropertyAddress(
@@ -138,7 +141,6 @@ final class SystemAudioTap {
 
         // 3. 用私有聚合设备包装 Tap（以默认扬声器为主时钟，保持采样同步）
         let aggUID = "com.sheng.suisheng.aec.agg.\(UUID().uuidString)"
-        let tapUID = tapDesc.uuid.uuidString
         let aggDesc: [String: Any] = [
             kAudioAggregateDeviceNameKey: "SuiSheng AEC Reference",
             kAudioAggregateDeviceUIDKey: aggUID,
@@ -189,9 +191,11 @@ final class SystemAudioTap {
         }
 
         self.loggedFirstRef = false
+        self.loggedFirstNonZeroRef = false
+        self.ioCallbackCount = 0
         self.lastError = nil
         self.isRunning = true
-        AppLog.shared.info("AEC", "SystemAudioTap started rate=\(Int(asbd.mSampleRate)) ch=\(asbd.mChannelsPerFrame) outputUID=\(outputUID)")
+        AppLog.shared.info("AEC", "SystemAudioTap started rate=\(Int(asbd.mSampleRate)) ch=\(asbd.mChannelsPerFrame) fmtFlags=\(asbd.mFormatFlags) tapUID=\(tapUID) outputUID=\(outputUID)")
     }
 
     private func stopLocked() {
@@ -259,14 +263,40 @@ final class SystemAudioTap {
               let ch = outBuf.int16ChannelData else { return }
 
         let sampleCount = Int(outBuf.frameLength)
+        ioCallbackCount += 1
+        var peak: Int16 = 0
+        for i in 0..<sampleCount {
+            let v = ch[0][i]
+            let a = v == Int16.min ? Int16.max : abs(v)
+            if a > peak { peak = a }
+        }
         if !loggedFirstRef {
             loggedFirstRef = true
-            AppLog.shared.info("AEC", "SystemAudioTap first reference chunk samples=\(sampleCount)")
+            AppLog.shared.info("AEC", "SystemAudioTap first chunk bufs=\(abl.count) inBytes=\(firstBuf.mDataByteSize) outSamples=\(sampleCount) peak=\(peak)")
+        }
+        if !loggedFirstNonZeroRef && peak > 10 {
+            loggedFirstNonZeroRef = true
+            AppLog.shared.info("AEC", "SystemAudioTap first NON-ZERO reference audio! peak=\(peak) cbCount=\(ioCallbackCount)")
         }
         onReferenceSamples?(UnsafeBufferPointer(start: ch[0], count: sampleCount))
     }
 
     // MARK: - CoreAudio Output Device Helpers
+
+    private static func tapUID(for tapID: AudioObjectID) -> String? {
+        var cfStr: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &cfStr) == noErr,
+              let uid = cfStr?.takeRetainedValue() else {
+            return nil
+        }
+        return uid as String
+    }
 
     private static func defaultOutputDeviceID() -> AudioDeviceID? {
         var devID: AudioDeviceID = AudioObjectID(kAudioObjectUnknown)
