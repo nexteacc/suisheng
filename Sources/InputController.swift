@@ -160,6 +160,10 @@ final class SuiShengInputController: IMKInputController {
         AppDelegate.shared?.showSettings()
     }
 
+    func currentBundleID() -> String {
+        activeClient()?.bundleIdentifier() ?? "unknown"
+    }
+
     private func activeClient() -> (AnyObject & IMKTextInput)? {
         if let c = currentClient { return c }
         return client()

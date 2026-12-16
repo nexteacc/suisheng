@@ -36,6 +36,14 @@ final class AppConfig: ObservableObject {
     @Published var autoFocusInputBox: Bool {
         didSet { defaults.set(autoFocusInputBox, forKey: Keys.autoFocusInputBox) }
     }
+    /// 暂停/恢复麦克风聆听的全局快捷键（默认 F1，可自定义）
+    @Published var toggleShortcut: HotKeyShortcut {
+        didSet {
+            defaults.set(Int(toggleShortcut.keyCode), forKey: Keys.toggleShortcutKeyCode)
+            defaults.set(Int(toggleShortcut.carbonModifiers), forKey: Keys.toggleShortcutModifiers)
+            HotKeyManager.shared.register(toggleShortcut)
+        }
+    }
     /// 静默 8 秒自动断开豆包连接（省钱、不传静音）
     let idleReturnSeconds: Double = 8.0
     /// 是否已完成首次引导
@@ -65,6 +73,8 @@ final class AppConfig: ObservableObject {
         static let autoPolish = "write.autoPolish"
         static let selectedMicrophoneUID = "listen.selectedMicrophoneUID"
         static let autoFocusInputBox = "general.autoFocusInputBox"
+        static let toggleShortcutKeyCode = "shortcut.toggleKeyCode"
+        static let toggleShortcutModifiers = "shortcut.toggleModifiers"
         static let onboardingCompleted = "general.onboardingCompleted"
         static let todayCharCount = "stats.todayCharCount"
         static let todayCharDate = "stats.todayCharDate"
@@ -79,6 +89,12 @@ final class AppConfig: ObservableObject {
         self.autoPolish = defaults.object(forKey: Keys.autoPolish) as? Bool ?? true
         self.selectedMicrophoneUID = defaults.string(forKey: Keys.selectedMicrophoneUID) ?? ""
         self.autoFocusInputBox = defaults.object(forKey: Keys.autoFocusInputBox) as? Bool ?? true
+        if let savedCode = defaults.object(forKey: Keys.toggleShortcutKeyCode) as? Int,
+           let savedMods = defaults.object(forKey: Keys.toggleShortcutModifiers) as? Int {
+            self.toggleShortcut = HotKeyShortcut(keyCode: UInt32(savedCode), carbonModifiers: UInt32(savedMods))
+        } else {
+            self.toggleShortcut = .defaultShortcut
+        }
         self.onboardingCompleted = defaults.bool(forKey: Keys.onboardingCompleted)
 
         let savedDate = defaults.string(forKey: Keys.todayCharDate)

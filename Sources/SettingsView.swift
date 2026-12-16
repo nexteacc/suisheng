@@ -53,7 +53,7 @@ struct SettingsView: View {
                     switch nav.selectedTab {
                     case .general: GeneralSettingsTab(config: config)
                     case .speech: SpeechSettingsTab(config: config)
-                    case .shortcuts: ShortcutsSettingsTab()
+                    case .shortcuts: ShortcutsSettingsTab(config: config)
                     case .permissions: PermissionsSettingsTab()
                     case .about: AboutSettingsTab()
                     }
@@ -271,18 +271,85 @@ private struct SpeechSettingsTab: View {
 // MARK: - 快捷键
 
 private struct ShortcutsSettingsTab: View {
+    @ObservedObject var config: AppConfig
+    @State private var isRecording = false
+    @State private var eventMonitor: Any?
+
     var body: some View {
         SettingsCard {
-            HStack {
-                Text("暂停 / 恢复聆听")
+            HStack(spacing: 12) {
+                Text("开关麦克风（暂停 / 恢复）")
                 Spacer()
-                Text("⌥ Space")
-                    .font(.system(.body, design: .monospaced))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.12))
-                    .cornerRadius(6)
+
+                Button {
+                    if isRecording {
+                        stopRecording(reregister: true)
+                    } else {
+                        startRecording()
+                    }
+                } label: {
+                    Text(isRecording ? "请按下快捷键…" : config.toggleShortcut.displayString)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundColor(isRecording ? .suishengAccent : .primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            isRecording
+                            ? Color.suishengAccent.opacity(0.14)
+                            : Color.secondary.opacity(0.12)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isRecording ? Color.suishengAccent : Color.clear, lineWidth: 1.2)
+                        )
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+
+                if config.toggleShortcut != .defaultShortcut {
+                    Button("恢复 F1") {
+                        stopRecording(reregister: false)
+                        config.toggleShortcut = .defaultShortcut
+                    }
+                    .controlSize(.small)
+                }
             }
+        }
+        .onDisappear {
+            if isRecording {
+                stopRecording(reregister: true)
+            }
+        }
+    }
+
+    private func startRecording() {
+        isRecording = true
+        // 录制期间暂时注销全局快捷键，防止按原快捷键误触发暂停
+        HotKeyManager.shared.unregister()
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Esc 取消录制
+            if event.keyCode == 53 && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+                stopRecording(reregister: true)
+                return nil
+            }
+            if let shortcut = HotKeyShortcut.from(event: event) {
+                stopRecording(reregister: false)
+                config.toggleShortcut = shortcut
+                return nil
+            }
+            NSSound.beep()
+            return nil
+        }
+    }
+
+    private func stopRecording(reregister: Bool) {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+        isRecording = false
+        if reregister {
+            HotKeyManager.shared.register(config.toggleShortcut)
         }
     }
 }
@@ -350,7 +417,7 @@ private struct AboutSettingsTab: View {
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("随声").font(.title3).fontWeight(.semibold)
-                    Text("v0.3.5")
+                    Text("v0.3.6")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

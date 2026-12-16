@@ -49,6 +49,9 @@ final class SessionCoordinator: ObservableObject {
     }
 
     private weak var activeController: SuiShengInputController?
+    private var activeControllerBundleID: String = ""
+    private var deactivateDebounceTimer: DispatchWorkItem?
+    private var sessionHasWrittenText = false
     private let audioLock = NSLock()
     private var isStreamingAudio = false
     private var sessionActive = false
@@ -76,6 +79,7 @@ final class SessionCoordinator: ObservableObject {
     private var perfWsConnectMs: Int = 0
     private var perfPrewarmHit = false
     private var perfFirstCharLogged = false
+    private var perfAppBundleID: String = "unknown"
 
     /// 每 200ms 发一次音频包（16kHz * 2B * 0.2s = 6400 bytes，豆包 2.0 推荐包长）
     private let sendChunkBytes = 6400
@@ -94,7 +98,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.5 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.6 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
     }
 
@@ -321,19 +325,35 @@ final class SessionCoordinator: ObservableObject {
 
     func controllerDidActivate(_ controller: SuiShengInputController) {
         let handle = {
-            AppLog.shared.info("IMK", "controllerDidActivate waiting=\(self.waitingForActivation)")
+            let newBundle = controller.currentBundleID()
+            AppLog.shared.info("IMK", "controllerDidActivate bundle=\(newBundle) waiting=\(self.waitingForActivation)")
+            let hadPendingDeactivate = (self.deactivateDebounceTimer != nil)
+            self.deactivateDebounceTimer?.cancel()
+            self.deactivateDebounceTimer = nil
+
             let previous = self.activeController
+            let previousBundle = self.activeControllerBundleID
             self.activeController = controller
-            // 跨窗口切换时若系统先发新窗口 activate 再发旧窗口 deactivate，立刻干净切断旧窗口识别流
+            self.activeControllerBundleID = newBundle
+
+            // 跨窗口切换时（不同应用）立刻干净切断旧窗口识别流；
+            // 同应用（如 Codex/Electron）5~80ms 假失焦抖动且尚未落字时保留当前连接不重连
             if previous != nil && previous !== controller && (self.sessionActive || self.isFinishingSession) {
-                self.abortVoiceSessionImmediately(reason: "switchWindow")
+                if previousBundle != newBundle || self.sessionHasWrittenText {
+                    self.abortVoiceSessionImmediately(reason: "switchWindow")
+                } else if hadPendingDeactivate {
+                    AppLog.shared.info("Session", "ignored same-app IMK flicker in \(newBundle), kept live stream")
+                }
+            } else if hadPendingDeactivate && (self.sessionActive || self.isFinishingSession) && previousBundle == newBundle && !self.sessionHasWrittenText {
+                AppLog.shared.info("Session", "ignored same-app IMK flicker in \(newBundle), kept live stream")
             }
+
             if self.waitingForActivation {
                 self.waitingForActivation = false
                 self.activationTimer?.cancel()
                 self.activationTimer = nil
                 self.beginDoubaoStream(engine: .imk)
-            } else {
+            } else if !self.sessionActive {
                 self.prewarmIfReady(reason: "windowActivate")
             }
         }
@@ -343,11 +363,25 @@ final class SessionCoordinator: ObservableObject {
     func controllerDidDeactivate(_ controller: SuiShengInputController) {
         let handle = {
             AppLog.shared.info("IMK", "controllerDidDeactivate sessionActive=\(self.sessionActive)")
-            if self.activeController === controller {
-                self.activeController = nil
-                if self.sessionActive || self.isFinishingSession || self.waitingForActivation {
+            guard self.activeController === controller else { return }
+
+            // 若当前正在建连且尚未落字，给 80ms 防抖避免 Codex/Electron 5~10ms 假失焦把连接掐断
+            if (self.sessionActive || self.isFinishingSession || self.waitingForActivation) && !self.sessionHasWrittenText {
+                self.deactivateDebounceTimer?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.activeController === controller else { return }
+                    self.deactivateDebounceTimer = nil
+                    self.activeController = nil
                     self.abortVoiceSessionImmediately(reason: "deactivate")
                 }
+                self.deactivateDebounceTimer = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+                return
+            }
+
+            self.activeController = nil
+            if self.sessionActive || self.isFinishingSession || self.waitingForActivation {
+                self.abortVoiceSessionImmediately(reason: "deactivate")
             }
         }
         if Thread.isMainThread { handle() } else { DispatchQueue.main.async { handle() } }
@@ -412,13 +446,16 @@ final class SessionCoordinator: ObservableObject {
         doubao.onTranscriptUpdate = { [weak self] newlyDefinite, partial in
             DispatchQueue.main.async {
                 guard let self, (self.sessionActive || self.isFinishingSession) else { return }
+                if !newlyDefinite.isEmpty || !partial.isEmpty {
+                    self.sessionHasWrittenText = true
+                }
                 if !self.perfFirstCharLogged && (!newlyDefinite.isEmpty || !partial.isEmpty) {
                     self.perfFirstCharLogged = true
                     let now = Date()
                     let totalMs = self.perfSpeechStart.map { Int(now.timeIntervalSince($0) * 1000) } ?? 0
                     let serverMs = self.perfWsConnectedAt.map { Int(now.timeIntervalSince($0) * 1000) } ?? 0
                     let eng = self.currentWriteEngine == .imk ? "IMK" : "DirectUnicode"
-                    AppLog.shared.info("Perf", "engine=\(eng) prewarm=\(self.perfPrewarmHit ? "hit" : "miss") wsConnect=\(self.perfWsConnectMs)ms serverFirstText=\(serverMs)ms totalToFirstChar=\(totalMs)ms")
+                    AppLog.shared.info("Perf", "app=\(self.perfAppBundleID) engine=\(eng) prewarm=\(self.perfPrewarmHit ? "hit" : "miss") wsConnect=\(self.perfWsConnectMs)ms serverFirstText=\(serverMs)ms totalToFirstChar=\(totalMs)ms")
                 }
                 switch self.currentWriteEngine {
                 case .imk:
@@ -638,7 +675,13 @@ final class SessionCoordinator: ObservableObject {
         perfWsConnectMs = 0
         perfPrewarmHit = false
         perfFirstCharLogged = false
-        AppLog.shared.info("Session", "beginDoubaoStream engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
+        sessionHasWrittenText = false
+        if engine == .imk, let ctrl = activeController {
+            perfAppBundleID = ctrl.currentBundleID()
+        } else {
+            perfAppBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        }
+        AppLog.shared.info("Session", "beginDoubaoStream app=\(perfAppBundleID) engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
         finishFallbackTimer?.cancel()
         finishFallbackTimer = nil
         sessionActive = true
@@ -665,8 +708,11 @@ final class SessionCoordinator: ObservableObject {
             self.idleTimer = nil
             self.finishFallbackTimer?.cancel()
             self.finishFallbackTimer = nil
+            self.deactivateDebounceTimer?.cancel()
+            self.deactivateDebounceTimer = nil
             self.sessionActive = false
             self.isFinishingSession = false
+            self.sessionHasWrittenText = false
             self.setStreamingAudio(false, clearBuffer: true)
             self.doubao.disconnect()
             DirectTextWriter.shared.resetSession()

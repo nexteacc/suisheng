@@ -202,8 +202,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         // 2. 暂停 / 恢复聆听
         let pauseTitle = coordinator.isPaused ? "恢复聆听" : "暂停聆听"
-        let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePause), keyEquivalent: " ")
-        pauseItem.keyEquivalentModifierMask = [.option]
+        let menuKey = config.toggleShortcut.menuKeyEquivalent
+        let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePause), keyEquivalent: menuKey.key)
+        pauseItem.keyEquivalentModifierMask = menuKey.modifiers
         pauseItem.target = self
         menu.addItem(pauseItem)
 

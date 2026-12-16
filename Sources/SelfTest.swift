@@ -27,6 +27,7 @@ enum SelfTestRunner {
         testAutoFocusCandidateRanking()
         testCoordinatorStateMachineNoRecursion()
         testDirectDiffEngineStreamingAndCorrections()
+        testHotKeyShortcutFormatting()
 
         if failures.isEmpty {
             print("== 全部通过 ==")
@@ -311,5 +312,13 @@ enum SelfTestRunner {
         expect(op5.backspaces == 0, "DirectDiff 阶段 5：commitInPlace 后不回删用户已发送文本")
         exec(op5)
         expect(String(screen) == "今天货物已经发出了，Minh 预计周五到👍。收到谢谢", "DirectDiff 阶段 5：追加准确")
+    }
+
+    private static func testHotKeyShortcutFormatting() {
+        expect(HotKeyShortcut.defaultShortcut.displayString == "F1", "默认快捷键为 F1")
+        expect(HotKeyShortcut.isFunctionKey(122), "F1 识别为功能键")
+        expect(!HotKeyShortcut.isFunctionKey(49), "Space 不是功能键")
+        let optSpace = HotKeyShortcut(keyCode: 49, carbonModifiers: 2048) // optionKey = 1 << 11 = 2048
+        expect(optSpace.displayString == "⌥ Space", "自定义组合快捷键格式化正确")
     }
 }
