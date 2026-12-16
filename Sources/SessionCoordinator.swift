@@ -95,13 +95,13 @@ final class SessionCoordinator: ObservableObject {
     func start() {
         config.ensureEnvFileExists()
         HotKeyManager.shared.onTogglePause = { [weak self] in
-            self?.togglePause()
+            self?.handleToggleHotKey()
         }
         HotKeyManager.shared.registerDefaultHotKey()
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.8 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.9 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
         prewarmIfReady(reason: "launch")
     }
@@ -118,6 +118,18 @@ final class SessionCoordinator: ObservableObject {
         HotKeyManager.shared.unregister()
     }
 
+    /// 全局快捷键响应：
+    /// - 若当前不在「随声」输入法（如在拼音/英文里），一键切回「随声」并立刻开麦+预热
+    /// - 若已在「随声」中，则在「暂停关麦 / 恢复开麦」之间切换
+    func handleToggleHotKey() {
+        if !inputSource.isSuiShengSelected() {
+            AppLog.shared.info("Core", "hotkey pressed while inactive -> switching to SuiSheng & opening mic")
+            activateSuiShengInputSource()
+            return
+        }
+        togglePause()
+    }
+
     func togglePause() {
         isPaused.toggle()
         if isPaused {
@@ -132,10 +144,11 @@ final class SessionCoordinator: ObservableObject {
         }
     }
 
-    /// 菜单栏一键切到随声输入法并开始聆听
+    /// 菜单栏或快捷键一键切到随声输入法并开始聆听
     func activateSuiShengInputSource() {
         isPaused = false
         _ = inputSource.switchToSuiSheng()
+        prewarmIfReady(reason: "hotkeyActivate", ignoreSelectedCheck: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             self.refreshListeningState()
         }
@@ -403,8 +416,9 @@ final class SessionCoordinator: ObservableObject {
     }
 
     func userEditedText() {
-        // 退格/删除/方向键等编辑操作：中断当前流防回写冲突，不切走输入法
+        // 退格/删除/方向键等编辑操作：中断当前流防回写冲突，顺手预热下一条连接，不切走输入法
         abortVoiceSessionImmediately(reason: "editKey")
+        prewarmIfReady(reason: "afterEdit")
     }
 
     func userCanceledUtterance() {
@@ -678,10 +692,10 @@ final class SessionCoordinator: ObservableObject {
         }
     }
 
-    private func prewarmIfReady(reason: String) {
+    private func prewarmIfReady(reason: String, ignoreSelectedCheck: Bool = false) {
         let run = {
             guard !self.isPaused, !self.isSystemSleeping, !self.sessionActive, !self.isFinishingSession else { return }
-            guard self.inputSource.isSuiShengSelected(), self.config.hasCredentials else { return }
+            guard (ignoreSelectedCheck || self.inputSource.isSuiShengSelected()), self.config.hasCredentials else { return }
             self.doubao.prewarm(using: self.config, reason: reason)
         }
         if Thread.isMainThread { run() } else { DispatchQueue.main.async { run() } }
