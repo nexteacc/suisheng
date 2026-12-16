@@ -33,7 +33,12 @@ cp build/icons/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp build/icons/MenuIconTemplate.pdf "$APP/Contents/Resources/MenuIconTemplate.pdf"
 cp suisheng.env.example "$APP/Contents/Resources/suisheng.env.example"
 
-echo "==> 签名（本机临时签名）"
-codesign --force --sign - "$APP"
+CERT_NAME="SuiSheng Local Signer"
+SIGN_ID="-"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "$CERT_NAME"; then
+  SIGN_ID="$CERT_NAME"
+fi
+echo "==> 签名 ($SIGN_ID)"
+codesign --force --sign "$SIGN_ID" "$APP"
 
 echo "==> 完成：$APP"
