@@ -29,6 +29,7 @@ enum SelfTestRunner {
         testDirectDiffEngineStreamingAndCorrections()
         testHotKeyShortcutFormatting()
         testPCMRingBufferWraparound()
+        testAcousticEchoCancellerConvergence()
 
         if failures.isEmpty {
             print("== 全部通过 ==")
@@ -343,5 +344,71 @@ enum SelfTestRunner {
         expect(ring.count == 0, "RingBuffer consumeAll 后清空")
         ring.append(Data([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]))
         expect(Array(ring.consumeAll()) == [12, 13, 14, 15, 16, 17, 18, 19], "RingBuffer 单次超容量写入保留尾部")
+    }
+
+    private static func testAcousticEchoCancellerConvergence() {
+        let aec = AcousticEchoCanceller()
+        let sampleRate = 16000.0
+        let frameSamples = 320 // 20ms
+        let totalFrames = 150  // 3.0s 足够 MDF 滤波器完全收敛
+        let delaySamples = 480 // 模拟 MacBook 扬声器到麦克风 30ms 延迟
+
+        // 1. 生成宽带合成音乐参考信号（多频谐波 + 伪随机调制）
+        var refAll = [Int16](repeating: 0, count: totalFrames * frameSamples + delaySamples)
+        var rng: UInt64 = 0x1234_5678_9ABC_DEF0
+        for i in 0..<refAll.count {
+            rng = rng &* 6364136223846793005 &+ 1
+            let noise = Double(Int64(bitPattern: rng) >> 48) / 32768.0
+            let t = Double(i) / sampleRate
+            let music = 0.35 * sin(2.0 * .pi * 220.0 * t)
+                + 0.25 * sin(2.0 * .pi * 554.37 * t)
+                + 0.20 * sin(2.0 * .pi * 880.0 * t)
+                + 0.20 * noise
+            let clamped = max(-1.0, min(1.0, music * 0.5))
+            refAll[i] = Int16(clamped * 32000.0)
+        }
+
+        // 2. 模拟麦克风录到的扬声器回声（30ms 延迟 + 房间次反射）
+        var inEnergyTail: Double = 0
+        var outEnergyTail: Double = 0
+
+        for f in 0..<totalFrames {
+            let start = f * frameSamples
+            let refSlice = Array(refAll[(start + delaySamples)..<(start + delaySamples + frameSamples)])
+            // 麦克风收到延迟 30ms 的回声 + 32ms 弱反射
+            var micSlice = [Int16](repeating: 0, count: frameSamples)
+            for i in 0..<frameSamples {
+                let idx = start + delaySamples + i
+                let direct = Double(refAll[idx - delaySamples]) * 0.65
+                let refl = idx >= delaySamples + 32 ? Double(refAll[idx - delaySamples - 32]) * 0.20 : 0.0
+                micSlice[i] = Int16(max(-32760.0, min(32760.0, direct + refl)))
+            }
+
+            aec.feedPlaybackReference(refSlice)
+            let micData = micSlice.withUnsafeBytes { Data($0) }
+            let outData = aec.processMicFrame(micData)
+
+            // 统计最后 1 秒收敛后的回声能量衰减
+            if f >= 100 {
+                for s in micSlice { inEnergyTail += Double(s) * Double(s) }
+                outData.withUnsafeBytes { raw in
+                    let outPtr = raw.bindMemory(to: Int16.self)
+                    for i in 0..<outPtr.count {
+                        let v = Double(outPtr[i])
+                        outEnergyTail += v * v
+                    }
+                }
+            }
+        }
+
+        let reductionDB = 10.0 * log10(max(inEnergyTail, 1.0) / max(outEnergyTail, 1.0))
+        expect(reductionDB >= 15.0, String(format: "AEC 频域回声消除收敛有效（实测衰减 %.1f dB >= 15 dB）", reductionDB))
+
+        // 3. 验证无外放时 100% 原始透传
+        aec.reset()
+        let sampleVoice = [Int16](repeating: 4000, count: frameSamples)
+        let rawVoice = sampleVoice.withUnsafeBytes { Data($0) }
+        let passthrough = aec.processMicFrame(rawVoice)
+        expect(passthrough == rawVoice, "AEC 无外放时 100% 零损耗直通")
     }
 }

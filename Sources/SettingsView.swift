@@ -228,6 +228,14 @@ private struct SpeechSettingsTab: View {
                         subtitle: "去口头语、自动加标点",
                         isOn: $config.autoPolish
                     )
+
+                    Divider().padding(.vertical, 12)
+
+                    SettingsToggleRow(
+                        title: "外放音乐回声消除",
+                        subtitle: "听歌/看视频时抵消本机外放声音（需允许系统录音权限）",
+                        isOn: $config.echoCancellationEnabled
+                    )
                 }
             }
         }
@@ -660,7 +668,7 @@ private struct AboutSettingsTab: View {
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("随声").font(.title3).fontWeight(.semibold)
-                    Text("v0.3.10")
+                    Text("v0.3.11-aec")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

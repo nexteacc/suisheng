@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.10</string>
+	<string>0.3.11</string>
 	<key>CFBundleVersion</key>
-	<string>13</string>
+	<string>14</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -32,6 +32,8 @@
 	<string>NSApplication</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>随声需要听到你的声音，才能把你说的话写进输入框。</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>随声需要读取本机外放音频作为参考信号，用于在听歌或看视频时消除扬声器回声，不会保存任何录音。</string>
 	<key>InputMethodConnectionName</key>
 	<string>SuiSheng_Connection</string>
 	<key>InputMethodServerControllerClass</key>

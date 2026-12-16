@@ -80,6 +80,8 @@ struct PCMByteRingBuffer {
 final class MicCapture {
     /// 20ms 帧回调（640 字节，16kHz 16-bit mono）
     var onPCMFrame: ((Data) -> Void)?
+    /// 可选帧级音频前处理（如回声消除 AEC）：在写入预录缓存和 VAD 之前执行
+    var framePreprocessor: ((Data) -> Data)?
     var onError: ((String) -> Void)?
 
     private let engine = AVAudioEngine()
@@ -385,12 +387,14 @@ final class MicCapture {
             while self.pcmAccumulator.count - self.accumulatorReadOffset >= self.frameBytes {
                 let start = self.accumulatorReadOffset
                 let end = start + self.frameBytes
-                let frameData = self.pcmAccumulator.subdata(in: start..<end)
+                let rawFrame = self.pcmAccumulator.subdata(in: start..<end)
                 self.accumulatorReadOffset = end
 
-                // O(1) 写入 300ms 环形预录缓冲
-                self.preRollRing.append(frameData)
-                self.onPCMFrame?(frameData)
+                let processedFrame = self.framePreprocessor?(rawFrame) ?? rawFrame
+
+                // O(1) 写入 300ms 环形预录缓冲（已消除外放回声）
+                self.preRollRing.append(processedFrame)
+                self.onPCMFrame?(processedFrame)
             }
 
             // 惰性回收已读前缀，避免每帧 O(N) 搬运

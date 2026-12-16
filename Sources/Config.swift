@@ -28,6 +28,10 @@ final class AppConfig: ObservableObject {
     @Published var autoPolish: Bool {
         didSet { defaults.set(autoPolish, forKey: Keys.autoPolish) }
     }
+    /// 外放音乐/视频回声消除（CoreAudio Process Tap + SpeexDSP AEC）
+    @Published var echoCancellationEnabled: Bool {
+        didSet { defaults.set(echoCancellationEnabled, forKey: Keys.echoCancellationEnabled) }
+    }
     /// 选中的麦克风 UID（空字符串表示跟随系统默认）
     @Published var selectedMicrophoneUID: String {
         didSet { defaults.set(selectedMicrophoneUID, forKey: Keys.selectedMicrophoneUID) }
@@ -73,6 +77,7 @@ final class AppConfig: ObservableObject {
         static let apiKey = "doubao.apiKey"
         static let vadSensitivity = "listen.vadSensitivity"
         static let autoPolish = "write.autoPolish"
+        static let echoCancellationEnabled = "listen.echoCancellationEnabled"
         static let selectedMicrophoneUID = "listen.selectedMicrophoneUID"
         static let autoFocusInputBox = "general.autoFocusInputBox"
         static let toggleShortcutKind = "shortcut.toggleKind"
@@ -91,6 +96,7 @@ final class AppConfig: ObservableObject {
 
         self.vadSensitivity = defaults.object(forKey: Keys.vadSensitivity) as? Double ?? 0.65
         self.autoPolish = defaults.object(forKey: Keys.autoPolish) as? Bool ?? true
+        self.echoCancellationEnabled = defaults.object(forKey: Keys.echoCancellationEnabled) as? Bool ?? true
         self.selectedMicrophoneUID = defaults.string(forKey: Keys.selectedMicrophoneUID) ?? ""
         self.autoFocusInputBox = defaults.object(forKey: Keys.autoFocusInputBox) as? Bool ?? true
         if let kindRaw = defaults.string(forKey: Keys.toggleShortcutKind),

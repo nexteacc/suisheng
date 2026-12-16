@@ -14,6 +14,20 @@ if [ ! -f build/icons/AppIcon.icns ] || [ ! -f build/icons/MenuIconTemplate.pdf 
   swift -module-cache-path "$MODCACHE" scripts/make_icon.swift build/icons
 fi
 
+SPEEX_DIR=third_party/speexdsp
+SPEEX_LIB=build/speexdsp/libspeexdsp_aec.a
+if [ ! -f "$SPEEX_LIB" ]; then
+  echo "==> 编译 SpeexDSP AEC ($ARCH)"
+  mkdir -p build/speexdsp
+  for f in mdf preprocess fftwrap filterbank kiss_fft kiss_fftr; do
+    clang -O3 -arch "$ARCH" -mmacosx-version-min=13.0 \
+      -DFLOATING_POINT -DUSE_KISS_FFT -DEXPORT= \
+      -I"$SPEEX_DIR/include" -I"$SPEEX_DIR/src" \
+      -c "$SPEEX_DIR/src/$f.c" -o "build/speexdsp/$f.o"
+  done
+  ar rcs "$SPEEX_LIB" build/speexdsp/*.o
+fi
+
 echo "==> 编译 ($ARCH)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -21,9 +35,12 @@ swiftc -swift-version 5 -O -whole-module-optimization \
   -module-cache-path "$MODCACHE" \
   -target "$ARCH-apple-macos13.0" \
   -module-name SuiSheng \
+  -import-objc-header Sources/SuiSheng-Bridging-Header.h \
+  -I "$SPEEX_DIR/include" \
   -framework Cocoa -framework InputMethodKit -framework Carbon \
   -framework AVFoundation -framework CoreAudio -framework AudioToolbox -framework Accelerate \
   -framework SwiftUI -framework ServiceManagement -lz \
+  "$SPEEX_LIB" \
   Sources/*.swift \
   -o "$APP/Contents/MacOS/SuiSheng"
 

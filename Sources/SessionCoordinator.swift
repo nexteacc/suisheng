@@ -39,6 +39,8 @@ final class SessionCoordinator: ObservableObject {
 
     private let config = AppConfig.shared
     private let mic = MicCapture()
+    private let aec = AcousticEchoCanceller()
+    private let systemAudioTap = SystemAudioTap()
     private let vad = VoiceActivityDetector()
     private let doubao = DoubaoClient()
     private let inputSource = InputSourceManager.shared
@@ -101,7 +103,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.10 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.11-aec micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials) aecEnabled=\(config.echoCancellationEnabled)")
         refreshListeningState()
         prewarmIfReady(reason: "launch")
     }
@@ -114,6 +116,8 @@ final class SessionCoordinator: ObservableObject {
         removeSystemObservers()
         endVoiceSession(refreshAfter: false)
         doubao.shutdown()
+        systemAudioTap.stop()
+        aec.reset()
         mic.stop(resetGraph: true)
         HotKeyManager.shared.unregister()
     }
@@ -135,6 +139,8 @@ final class SessionCoordinator: ObservableObject {
         if isPaused {
             doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
+            systemAudioTap.stop()
+            aec.reset()
             mic.stop(resetGraph: false)
             updateState(.paused)
         } else {
@@ -165,18 +171,23 @@ final class SessionCoordinator: ObservableObject {
         if isSystemSleeping {
             doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
+            systemAudioTap.stop()
+            aec.reset()
             mic.stop(resetGraph: true)
             updateState(.sleeping)
             return
         }
 
         guard !isPaused else {
+            systemAudioTap.stop()
+            aec.reset()
             mic.stop()
             updateState(.paused)
             return
         }
 
         guard MicCapture.authorizationStatus() == .authorized else {
+            systemAudioTap.stop()
             mic.stop()
             updateState(.missingMicPermission)
             return
@@ -186,12 +197,15 @@ final class SessionCoordinator: ObservableObject {
         guard inputSource.isSuiShengSelected() else {
             doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
+            systemAudioTap.stop()
+            aec.reset()
             mic.stop()
             updateState(.inactiveInputSource)
             return
         }
 
         guard config.hasCredentials else {
+            systemAudioTap.stop()
             mic.stop()
             updateState(.missingCredentials)
             return
@@ -199,6 +213,12 @@ final class SessionCoordinator: ObservableObject {
 
         // 由音频串行队列幂等保证开麦，彻底消除 stop/start 异步交错竞态
         mic.ensureRunning(preferredDeviceUID: config.selectedMicrophoneUID)
+        if config.echoCancellationEnabled {
+            systemAudioTap.start()
+        } else {
+            systemAudioTap.stop()
+            aec.reset()
+        }
 
         if !sessionActive {
             updateState(.standby)
@@ -283,6 +303,8 @@ final class SessionCoordinator: ObservableObject {
                 self.inputSource.rememberCurrentIfNotSuiSheng()
                 self.doubao.cancelPrewarm()
                 self.endVoiceSession(refreshAfter: false)
+                self.systemAudioTap.stop()
+                self.aec.reset()
                 self.mic.stop()
                 if !self.isPaused && !self.isSystemSleeping {
                     self.updateState(.inactiveInputSource)
@@ -297,6 +319,8 @@ final class SessionCoordinator: ObservableObject {
         isSystemSleeping = true
         doubao.cancelPrewarm()
         endVoiceSession(refreshAfter: false)
+        systemAudioTap.stop()
+        aec.reset()
         mic.stop(resetGraph: true)
         updateState(.sleeping)
     }
@@ -443,9 +467,27 @@ final class SessionCoordinator: ObservableObject {
             .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshListeningState() }
             .store(in: &cancellables)
+
+        config.$echoCancellationEnabled
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                AppLog.shared.info("AEC", "setting changed echoCancellationEnabled=\(enabled)")
+                self.aec.reset()
+                self.refreshListeningState()
+            }
+            .store(in: &cancellables)
     }
 
     private func bindCallbacks() {
+        systemAudioTap.onReferenceSamples = { [weak self] samples in
+            self?.aec.feedPlaybackReference(samples)
+        }
+        mic.framePreprocessor = { [weak self] frame in
+            guard let self, self.config.echoCancellationEnabled else { return frame }
+            return self.aec.processMicFrame(frame)
+        }
         mic.onPCMFrame = { [weak self] frame in
             self?.handleAudioFrame(frame)
         }
