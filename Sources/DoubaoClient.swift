@@ -152,12 +152,14 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
                     guard let self else { return }
                     if let error {
                         self.queue.async {
+                            guard self.webSocketTask === webSocketTask, !self.isClosing else { return }
                             self.onError?("发送配置包失败：\(error.localizedDescription)")
                             self.disconnectLocked()
                         }
                         return
                     }
                     self.queue.async {
+                        guard self.webSocketTask === webSocketTask, !self.isClosing else { return }
                         self.isConnected = true
                         AppLog.shared.info("Doubao", "connected, flushing \(self.pendingAudioChunks.count) queued chunks")
                         self.onConnected?()
@@ -213,10 +215,9 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         task.send(.data(packet)) { [weak self] error in
             guard let self, let error else { return }
             self.queue.async {
-                if !self.isClosing {
-                    self.onError?("发送音频失败：\(error.localizedDescription)")
-                    self.disconnectLocked()
-                }
+                guard self.webSocketTask === task, !self.isClosing else { return }
+                self.onError?("发送音频失败：\(error.localizedDescription)")
+                self.disconnectLocked()
             }
         }
     }
@@ -287,6 +288,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func disconnectLocked() {
+        isClosing = true
         isConnected = false
         pendingAudioChunks.removeAll()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)

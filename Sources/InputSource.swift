@@ -2,7 +2,7 @@ import Foundation
 import Carbon
 import AppKit
 
-/// 系统输入法切换器：负责检测随声输入法是否已启用、说话时切入随声、停下后切回用户原输入法
+/// 系统输入法管理器：负责检测随声输入法是否已启用、是否被选中以及按需手动切入随声
 final class InputSourceManager {
     static let shared = InputSourceManager()
 
@@ -47,14 +47,14 @@ final class InputSourceManager {
         }
     }
 
-    /// 记住当前非随声输入法（供用户在随声中手动打字时切回）
+    /// 记住当前非随声输入法（仅供无辅助功能时的内部重绑兜底参考）
     func rememberCurrentIfNotSuiSheng() {
         if let currentID = currentInputSourceID(), currentID != suiShengID {
             previousSourceID = currentID
         }
     }
 
-    /// 切换到随声输入法，并记住切换前的输入法（用于稍后切回）
+    /// 切换到随声输入法
     @discardableResult
     func switchToSuiSheng() -> Bool {
         rememberCurrentIfNotSuiSheng()
@@ -62,14 +62,6 @@ final class InputSourceManager {
             return false
         }
         return TISSelectInputSource(target) == noErr
-    }
-
-    /// 切回之前的输入法（例如拼音输入法）
-    func restorePreviousSource() {
-        guard let prevID = previousSourceID, prevID != suiShengID else { return }
-        if let prev = findInputSource(id: prevID, includeAllInstalled: false) {
-            TISSelectInputSource(prev)
-        }
     }
 
     /// 内部快速重绑：短暂切到另一个已启用输入法再立刻切回随声，强制 macOS 向当前有光标的输入框补发 activateServer

@@ -263,8 +263,12 @@ enum SelfTestRunner {
 
     private static func testCoordinatorStateMachineNoRecursion() {
         let coord = SessionCoordinator.shared
-        // 验证未启动/暂停/恢复状态流转绝不发生递归崩溃
+        // 验证未启动/暂停/恢复与手动中断流转绝不发生递归崩溃，也不改变输入法
         coord.refreshListeningState()
+        coord.userPressedReturn()
+        coord.userEditedText()
+        coord.userCanceledUtterance()
+        coord.userStartedManualTyping()
         coord.togglePause()
         expect(coord.state == .paused, "StateMachine 暂停状态正确")
         coord.togglePause()

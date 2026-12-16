@@ -84,9 +84,9 @@ final class SuiShengInputController: IMKInputController {
     }
 
     /// 处理键盘事件：
-    /// - 回车键：先把未定稿的字正式写入，再把回车交给目标应用（发送）
-    /// - ESC：取消当前未定稿文字
-    /// - 其他按键：手动优先，定稿当前字并把按键交给目标应用，同时通知协调器切回原输入法
+    /// - 回车键：先把未定稿的字正式写入，立即断开当前识别流防止延迟复写，再把回车交给目标应用（发送）
+    /// - ESC：取消当前未定稿文字并断开识别流
+    /// - 其他按键：定稿当前字并中断当前语音流防冲突，直接透传按键，绝不自动切走随声输入法
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event, event.type == .keyDown else { return false }
 
@@ -108,13 +108,15 @@ final class SuiShengInputController: IMKInputController {
         if isEscape {
             if !currentMarkedText.isEmpty {
                 clearMarkedText()
+                SessionCoordinator.shared.userCanceledUtterance()
                 return true
             }
+            SessionCoordinator.shared.userCanceledUtterance()
             return false
         }
 
         // 非打字控制键（退格、删除、方向键、Tab、PageUp/Down、Home/End）直接透传给应用，
-        // 不触发切走输入法，方便删改错字后继续说话
+        // 中断当前语音流防止延迟包覆盖刚删改的字，且绝不切走输入法
         let nonTypingKeyCodes: Set<UInt16> = [
             48,  // Tab
             51,  // Backspace / Delete
@@ -127,10 +129,12 @@ final class SuiShengInputController: IMKInputController {
         ]
         if nonTypingKeyCodes.contains(keyCode) {
             commitMarkedTextIfNeeded()
+            SessionCoordinator.shared.userEditedText()
             return false
         }
 
-        // 只有在真正敲字母/数字/标点（且不带 Cmd/Ctrl/Opt 修饰键）准备手动打字时，才切回原输入法
+        // 敲空格/字母/数字/标点（不带 Cmd/Ctrl/Opt 修饰键）时，定稿当前字并中断当前语音流，
+        // 直接把按键交给应用，绝不切走随声输入法
         let mods = event.modifierFlags.intersection([.command, .control, .option])
         if mods.isEmpty, let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
             let isPrintable = chars.unicodeScalars.contains { scalar in

@@ -53,7 +53,6 @@ final class SessionCoordinator: ObservableObject {
     private var isStreamingAudio = false
     private var sessionActive = false
     private var isFinishingSession = false
-    private var shouldRestoreOnFinish = false
     private var waitingForActivation = false
     private var isSystemSleeping = false
     private var isInternalRebinding = false
@@ -88,7 +87,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.3 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.4 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
     }
 
@@ -98,7 +97,7 @@ final class SessionCoordinator: ObservableObject {
             globalKeyMonitor = nil
         }
         removeSystemObservers()
-        endVoiceSession(restoreInputSource: false, refreshAfter: false)
+        endVoiceSession(refreshAfter: false)
         mic.stop()
         HotKeyManager.shared.unregister()
     }
@@ -106,7 +105,7 @@ final class SessionCoordinator: ObservableObject {
     func togglePause() {
         isPaused.toggle()
         if isPaused {
-            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            endVoiceSession(refreshAfter: false)
             mic.stop()
             updateState(.paused)
         } else {
@@ -132,7 +131,7 @@ final class SessionCoordinator: ObservableObject {
 
     func refreshListeningState() {
         if isSystemSleeping {
-            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            endVoiceSession(refreshAfter: false)
             mic.stop()
             updateState(.sleeping)
             return
@@ -152,7 +151,7 @@ final class SessionCoordinator: ObservableObject {
 
         // 核心规则：只有在「随声输入法」被选中时才开麦；切到任何其他输入法立即关麦（橙灯熄灭）
         guard inputSource.isSuiShengSelected() else {
-            endVoiceSession(restoreInputSource: false, refreshAfter: false)
+            endVoiceSession(refreshAfter: false)
             mic.stop()
             updateState(.inactiveInputSource)
             return
@@ -247,7 +246,7 @@ final class SessionCoordinator: ObservableObject {
                 let currentID = self.inputSource.currentInputSourceID() ?? "unknown"
                 AppLog.shared.info("Core", "input source settled -> \(currentID) (mic OFF)")
                 self.inputSource.rememberCurrentIfNotSuiSheng()
-                self.endVoiceSession(restoreInputSource: false, refreshAfter: false)
+                self.endVoiceSession(refreshAfter: false)
                 self.mic.stop()
                 if !self.isPaused && !self.isSystemSleeping {
                     self.updateState(.inactiveInputSource)
@@ -260,7 +259,7 @@ final class SessionCoordinator: ObservableObject {
 
     private func handleSystemSleep() {
         isSystemSleeping = true
-        endVoiceSession(restoreInputSource: false, refreshAfter: false)
+        endVoiceSession(refreshAfter: false)
         mic.stop()
         updateState(.sleeping)
     }
@@ -294,6 +293,7 @@ final class SessionCoordinator: ObservableObject {
             let nonTyping: Set<UInt16> = [48, 51, 53, 115, 116, 117, 119, 121, 123, 124, 125, 126]
             if nonTyping.contains(keyCode) {
                 DirectTextWriter.shared.commitInPlaceOnUserKey()
+                self.userEditedText()
                 return
             }
             let mods = event.modifierFlags.intersection([.command, .control, .option])
@@ -319,35 +319,39 @@ final class SessionCoordinator: ObservableObject {
     }
 
     func controllerDidDeactivate(_ controller: SuiShengInputController) {
-        DispatchQueue.main.async {
+        let handle = {
             AppLog.shared.info("IMK", "controllerDidDeactivate sessionActive=\(self.sessionActive)")
             if self.activeController === controller {
                 self.activeController = nil
-                if self.sessionActive {
-                    self.endVoiceSession(restoreInputSource: false)
+                if self.sessionActive || self.isFinishingSession || self.waitingForActivation {
+                    self.abortVoiceSessionImmediately(reason: "deactivate")
                 }
             }
         }
+        if Thread.isMainThread { handle() } else { DispatchQueue.main.async { handle() } }
     }
 
     func userPressedReturn() {
-        DispatchQueue.main.async {
-            // 回车已把当前句定稿并发送；重置静默计时器，光标仍在输入框里，用户可继续说下一条
-            if self.sessionActive {
-                self.resetIdleTimer()
-            }
-        }
+        // 回车已把当前句定稿并发送：立即断开当前识别流并清空预录缓冲，
+        // 避免豆包二遍定稿延迟 0.4s 到达把刚发出去的句子又重复写一遍；
+        // 保持在随声输入法与待命状态，用户可立刻继续说下一句。
+        abortVoiceSessionImmediately(reason: "return")
+    }
+
+    func userEditedText() {
+        // 退格/删除/方向键等编辑操作：中断当前流防回写冲突，不切走输入法
+        abortVoiceSessionImmediately(reason: "editKey")
+    }
+
+    func userCanceledUtterance() {
+        // ESC 取消当前未定稿句：立即断开识别流，不切走输入法
+        abortVoiceSessionImmediately(reason: "escape")
     }
 
     func userStartedManualTyping() {
-        DispatchQueue.main.async {
-            // 手动优先：用户真的开始敲键盘打字时，结束语音会话并切回原拼音输入法
-            if self.sessionActive || self.waitingForActivation {
-                self.endVoiceSession(restoreInputSource: true)
-            } else {
-                self.inputSource.restorePreviousSource()
-            }
-        }
+        // 手动打字（空格/字母/数字/标点）：仅中断当前语音流防文字穿插，
+        // 绝不自动切走「随声」输入法，避免输入法乱跳。
+        abortVoiceSessionImmediately(reason: "manualTyping")
     }
 
     // MARK: - 内部绑定
@@ -376,12 +380,14 @@ final class SessionCoordinator: ObservableObject {
         doubao.onTranscriptUpdate = { [weak self] newlyDefinite, partial in
             DispatchQueue.main.async {
                 guard let self, (self.sessionActive || self.isFinishingSession) else { return }
-                if self.currentWriteEngine == .imk, let ctrl = self.activeController {
+                switch self.currentWriteEngine {
+                case .imk:
+                    guard let ctrl = self.activeController else { return }
                     for sentence in newlyDefinite {
                         ctrl.commitText(sentence)
                     }
                     ctrl.updateMarkedText(partial)
-                } else {
+                case .directUnicode:
                     DirectTextWriter.shared.applyTranscript(newlyDefinite: newlyDefinite, partial: partial)
                 }
             }
@@ -389,7 +395,7 @@ final class SessionCoordinator: ObservableObject {
 
         doubao.onSessionFinished = { [weak self] in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, (self.sessionActive || self.isFinishingSession) else { return }
                 self.finishFallbackTimer?.cancel()
                 self.finishFallbackTimer = nil
                 if self.currentWriteEngine == .imk {
@@ -397,21 +403,16 @@ final class SessionCoordinator: ObservableObject {
                 } else {
                     DirectTextWriter.shared.commitInPlaceOnUserKey()
                 }
-                let restore = self.shouldRestoreOnFinish
-                self.shouldRestoreOnFinish = false
                 self.sessionActive = false
                 self.isFinishingSession = false
                 self.setStreamingAudio(false)
-                if restore {
-                    self.inputSource.restorePreviousSource()
-                }
                 self.refreshListeningState()
             }
         }
 
         doubao.onError = { [weak self] msg in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, (self.sessionActive || self.isFinishingSession || self.waitingForActivation) else { return }
                 self.finishFallbackTimer?.cancel()
                 self.finishFallbackTimer = nil
                 if self.currentWriteEngine == .imk {
@@ -419,15 +420,10 @@ final class SessionCoordinator: ObservableObject {
                 } else {
                     DirectTextWriter.shared.commitInPlaceOnUserKey()
                 }
-                let restore = self.shouldRestoreOnFinish
-                self.shouldRestoreOnFinish = false
                 self.sessionActive = false
                 self.isFinishingSession = false
                 self.waitingForActivation = false
                 self.setStreamingAudio(false)
-                if restore {
-                    self.inputSource.restorePreviousSource()
-                }
                 self.updateState(.error(msg))
                 // 3 秒后自动恢复待命，不卡死在错误态
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
@@ -604,7 +600,34 @@ final class SessionCoordinator: ObservableObject {
         resetIdleTimer()
     }
 
-    private func endVoiceSession(restoreInputSource: Bool, refreshAfter: Bool = true) {
+    private func abortVoiceSessionImmediately(reason: String) {
+        let run = {
+            guard self.sessionActive || self.isFinishingSession || self.waitingForActivation else { return }
+            AppLog.shared.info("Session", "abort voice session immediately reason=\(reason)")
+            self.waitingForActivation = false
+            self.activationTimer?.cancel()
+            self.activationTimer = nil
+            self.idleTimer?.cancel()
+            self.idleTimer = nil
+            self.finishFallbackTimer?.cancel()
+            self.finishFallbackTimer = nil
+            self.sessionActive = false
+            self.isFinishingSession = false
+            self.setStreamingAudio(false, clearBuffer: true)
+            self.doubao.disconnect()
+            DirectTextWriter.shared.resetSession()
+            _ = self.mic.consumePreRoll()
+            self.vad.reset()
+            self.refreshListeningState()
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.async { run() }
+        }
+    }
+
+    private func endVoiceSession(refreshAfter: Bool = true) {
         waitingForActivation = false
         activationTimer?.cancel()
         activationTimer = nil
@@ -618,24 +641,18 @@ final class SessionCoordinator: ObservableObject {
             }
             sessionActive = false
             isFinishingSession = true
-            shouldRestoreOnFinish = restoreInputSource
             doubao.finishAudio()
 
             // 等待服务端返回最后一包定稿（最多 1.2 秒），超时则兜底定稿
             let fallback = DispatchWorkItem { [weak self] in
                 guard let self, self.isFinishingSession else { return }
                 self.isFinishingSession = false
-                let restore = self.shouldRestoreOnFinish
-                self.shouldRestoreOnFinish = false
                 if self.currentWriteEngine == .imk {
                     self.activeController?.commitMarkedTextIfNeeded()
                 } else {
                     DirectTextWriter.shared.commitInPlaceOnUserKey()
                 }
                 self.doubao.disconnect()
-                if restore {
-                    self.inputSource.restorePreviousSource()
-                }
                 if refreshAfter {
                     self.refreshListeningState()
                 }
@@ -645,9 +662,6 @@ final class SessionCoordinator: ObservableObject {
             return
         }
 
-        if restoreInputSource {
-            inputSource.restorePreviousSource()
-        }
         if refreshAfter {
             refreshListeningState()
         }
@@ -676,7 +690,7 @@ final class SessionCoordinator: ObservableObject {
         let timeout = max(2.0, config.idleReturnSeconds)
         let work = DispatchWorkItem { [weak self] in
             // 安静超时：断开豆包连接省钱，不切走输入法避免来回跳动
-            self?.endVoiceSession(restoreInputSource: false)
+            self?.endVoiceSession()
         }
         idleTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
