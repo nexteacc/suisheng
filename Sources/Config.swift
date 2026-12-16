@@ -36,11 +36,13 @@ final class AppConfig: ObservableObject {
     @Published var autoFocusInputBox: Bool {
         didSet { defaults.set(autoFocusInputBox, forKey: Keys.autoFocusInputBox) }
     }
-    /// 暂停/恢复麦克风聆听的全局快捷键（默认 F1，可自定义）
+    /// 暂停/恢复麦克风聆听的全局快捷键（默认 Fn，可自定义）
     @Published var toggleShortcut: HotKeyShortcut {
         didSet {
+            defaults.set(toggleShortcut.isFnOnly, forKey: Keys.toggleShortcutIsFnOnly)
             defaults.set(Int(toggleShortcut.keyCode), forKey: Keys.toggleShortcutKeyCode)
             defaults.set(Int(toggleShortcut.carbonModifiers), forKey: Keys.toggleShortcutModifiers)
+            defaults.set(toggleShortcut.usesFnModifier, forKey: Keys.toggleShortcutUsesFnMod)
             HotKeyManager.shared.register(toggleShortcut)
         }
     }
@@ -73,8 +75,10 @@ final class AppConfig: ObservableObject {
         static let autoPolish = "write.autoPolish"
         static let selectedMicrophoneUID = "listen.selectedMicrophoneUID"
         static let autoFocusInputBox = "general.autoFocusInputBox"
+        static let toggleShortcutIsFnOnly = "shortcut.toggleIsFnOnly"
         static let toggleShortcutKeyCode = "shortcut.toggleKeyCode"
         static let toggleShortcutModifiers = "shortcut.toggleModifiers"
+        static let toggleShortcutUsesFnMod = "shortcut.toggleUsesFnMod"
         static let onboardingCompleted = "general.onboardingCompleted"
         static let todayCharCount = "stats.todayCharCount"
         static let todayCharDate = "stats.todayCharDate"
@@ -89,9 +93,17 @@ final class AppConfig: ObservableObject {
         self.autoPolish = defaults.object(forKey: Keys.autoPolish) as? Bool ?? true
         self.selectedMicrophoneUID = defaults.string(forKey: Keys.selectedMicrophoneUID) ?? ""
         self.autoFocusInputBox = defaults.object(forKey: Keys.autoFocusInputBox) as? Bool ?? true
-        if let savedCode = defaults.object(forKey: Keys.toggleShortcutKeyCode) as? Int,
+        if defaults.object(forKey: Keys.toggleShortcutIsFnOnly) != nil,
+           let savedCode = defaults.object(forKey: Keys.toggleShortcutKeyCode) as? Int,
            let savedMods = defaults.object(forKey: Keys.toggleShortcutModifiers) as? Int {
-            self.toggleShortcut = HotKeyShortcut(keyCode: UInt32(savedCode), carbonModifiers: UInt32(savedMods))
+            let isFnOnly = defaults.bool(forKey: Keys.toggleShortcutIsFnOnly)
+            let usesFnMod = defaults.bool(forKey: Keys.toggleShortcutUsesFnMod)
+            self.toggleShortcut = HotKeyShortcut(
+                isFnOnly: isFnOnly,
+                keyCode: UInt32(savedCode),
+                carbonModifiers: UInt32(savedMods),
+                usesFnModifier: usesFnMod
+            )
         } else {
             self.toggleShortcut = .defaultShortcut
         }

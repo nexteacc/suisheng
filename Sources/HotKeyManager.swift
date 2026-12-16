@@ -2,13 +2,26 @@ import Foundation
 import Carbon
 import AppKit
 
-/// 全局快捷键描述（支持单独功能键 F1~F19，或带 ⌘/⌥/⌃ 修饰键的任意组合）
+/// 全局快捷键描述：支持单按 Fn、单按 F1~F19，以及任意 ⌘/⌥/⌃/⇧/Fn 组合键
 struct HotKeyShortcut: Equatable {
+    /// true 表示单按物理 Fn（🌐）键触发（松开时无其他按键即触发）
+    let isFnOnly: Bool
+    /// Carbon 虚拟键码（isFnOnly == true 时为 kVK_Function = 63）
     let keyCode: UInt32
+    /// Carbon 修饰键掩码（cmdKey / optionKey / controlKey / shiftKey）
     let carbonModifiers: UInt32
+    /// 是否包含物理 Fn 修饰键（例如 Fn + Space）
+    let usesFnModifier: Bool
 
-    /// 默认快捷键：F1（单键即可暂停/恢复麦克风聆听）
-    static let defaultShortcut = HotKeyShortcut(keyCode: UInt32(kVK_F1), carbonModifiers: 0)
+    /// 默认快捷键：单按 Fn 键开关麦克风
+    static let fnDefault = HotKeyShortcut(
+        isFnOnly: true,
+        keyCode: UInt32(kVK_Function),
+        carbonModifiers: 0,
+        usesFnModifier: false
+    )
+
+    static let defaultShortcut = fnDefault
 
     static let functionKeyCodes: Set<UInt16> = [
         UInt16(kVK_F1), UInt16(kVK_F2), UInt16(kVK_F3), UInt16(kVK_F4),
@@ -22,10 +35,11 @@ struct HotKeyShortcut: Equatable {
         functionKeyCodes.contains(keyCode)
     }
 
-    /// 从 NSEvent 录制快捷键；普通按键要求至少带 ⌘ / ⌥ / ⌃，功能键（F1~F19）允许单键
-    static func from(event: NSEvent) -> HotKeyShortcut? {
+    /// 从 keyDown 事件构造快捷键：
+    /// - F1~F19 允许单键或带修饰键
+    /// - 普通键要求至少带有 ⌘ / ⌥ / ⌃ / 物理 Fn 之一，避免误占日常打字键
+    static func fromKeyDown(event: NSEvent, fnPhysicalHeld: Bool) -> HotKeyShortcut? {
         let code = event.keyCode
-        // 忽略纯修饰键本身
         let modifierOnlyKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
         if modifierOnlyKeyCodes.contains(code) { return nil }
 
@@ -37,32 +51,58 @@ struct HotKeyShortcut: Equatable {
         if flags.contains(.shift)   { carbonMods |= UInt32(shiftKey) }
 
         if isFunctionKey(code) {
-            return HotKeyShortcut(keyCode: UInt32(code), carbonModifiers: carbonMods)
+            return HotKeyShortcut(
+                isFnOnly: false,
+                keyCode: UInt32(code),
+                carbonModifiers: carbonMods,
+                usesFnModifier: false
+            )
         }
 
-        // 非功能键必须带有 ⌘、⌥ 或 ⌃，避免误占普通打字键
-        let hasPrimaryMod = flags.contains(.command) || flags.contains(.option) || flags.contains(.control)
+        let hasPrimaryMod = flags.contains(.command) || flags.contains(.option) || flags.contains(.control) || fnPhysicalHeld
         guard hasPrimaryMod else { return nil }
-        return HotKeyShortcut(keyCode: UInt32(code), carbonModifiers: carbonMods)
+
+        return HotKeyShortcut(
+            isFnOnly: false,
+            keyCode: UInt32(code),
+            carbonModifiers: carbonMods,
+            usesFnModifier: fnPhysicalHeld
+        )
     }
 
     var displayString: String {
-        var parts = ""
-        if (carbonModifiers & UInt32(controlKey)) != 0 { parts += "⌃" }
-        if (carbonModifiers & UInt32(optionKey)) != 0  { parts += "⌥" }
-        if (carbonModifiers & UInt32(shiftKey)) != 0   { parts += "⇧" }
-        if (carbonModifiers & UInt32(cmdKey)) != 0     { parts += "⌘" }
-        let keyName = Self.keyCodeName(UInt16(keyCode))
-        return parts.isEmpty ? keyName : "\(parts) \(keyName)"
+        if isFnOnly { return "Fn" }
+        var parts: [String] = []
+        if usesFnModifier { parts.append("Fn") }
+        var sym = ""
+        if (carbonModifiers & UInt32(controlKey)) != 0 { sym += "⌃" }
+        if (carbonModifiers & UInt32(optionKey)) != 0  { sym += "⌥" }
+        if (carbonModifiers & UInt32(shiftKey)) != 0   { sym += "⇧" }
+        if (carbonModifiers & UInt32(cmdKey)) != 0     { sym += "⌘" }
+        if !sym.isEmpty { parts.append(sym) }
+        parts.append(Self.keyCodeName(UInt16(keyCode)))
+        return parts.joined(separator: " ")
     }
 
     var menuKeyEquivalent: (key: String, modifiers: NSEvent.ModifierFlags) {
+        if isFnOnly || usesFnModifier {
+            return ("", [])
+        }
         var mods: NSEvent.ModifierFlags = []
         if (carbonModifiers & UInt32(controlKey)) != 0 { mods.insert(.control) }
         if (carbonModifiers & UInt32(optionKey)) != 0  { mods.insert(.option) }
         if (carbonModifiers & UInt32(shiftKey)) != 0   { mods.insert(.shift) }
         if (carbonModifiers & UInt32(cmdKey)) != 0     { mods.insert(.command) }
         return (Self.menuKeyChar(UInt16(keyCode)), mods)
+    }
+
+    var cocoaModifiers: NSEvent.ModifierFlags {
+        var mods: NSEvent.ModifierFlags = []
+        if (carbonModifiers & UInt32(controlKey)) != 0 { mods.insert(.control) }
+        if (carbonModifiers & UInt32(optionKey)) != 0  { mods.insert(.option) }
+        if (carbonModifiers & UInt32(shiftKey)) != 0   { mods.insert(.shift) }
+        if (carbonModifiers & UInt32(cmdKey)) != 0     { mods.insert(.command) }
+        return mods
     }
 
     private static func menuKeyChar(_ code: UInt16) -> String {
@@ -88,6 +128,7 @@ struct HotKeyShortcut: Equatable {
 
     static func keyCodeName(_ code: UInt16) -> String {
         switch Int(code) {
+        case kVK_Function: return "Fn"
         case kVK_F1: return "F1"
         case kVK_F2: return "F2"
         case kVK_F3: return "F3"
@@ -112,6 +153,10 @@ struct HotKeyShortcut: Equatable {
         case kVK_Tab: return "Tab"
         case kVK_Delete: return "⌫"
         case kVK_Escape: return "Esc"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_DownArrow: return "↓"
+        case kVK_UpArrow: return "↑"
         case kVK_ANSI_A: return "A"
         case kVK_ANSI_B: return "B"
         case kVK_ANSI_C: return "C"
@@ -164,15 +209,26 @@ struct HotKeyShortcut: Equatable {
     }
 }
 
-/// 全局快捷键管理（Carbon RegisterEventHotKey，无需辅助功能权限）
-/// 默认：F1 切换暂停/恢复聆听，支持用户自定义
+/// 全局快捷键管理：
+/// - 单按 Fn 或 Fn 组合键：通过 NSEvent 全局 + 本地事件监听（精准识别单按 Fn，不误触 Fn+方向键/退格/F键）
+/// - 其他标准组合键与 F1~F19：通过 Carbon RegisterEventHotKey 全局注册并拦截，不往应用里输入乱码
 final class HotKeyManager {
     static let shared = HotKeyManager()
 
     var onTogglePause: (() -> Void)?
+    private(set) var lastRegisterSucceeded = true
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var activeShortcut: HotKeyShortcut = .defaultShortcut
+
+    // Fn 单按检测状态
+    private var fnDownAt: Date?
+    private var fnCombinedWithOther = false
+    private var fnPhysicalHeld = false
+    private var lastTriggerTime: Date = .distantPast
 
     private init() {}
 
@@ -183,6 +239,14 @@ final class HotKeyManager {
     @discardableResult
     func register(_ shortcut: HotKeyShortcut) -> Bool {
         unregister()
+        activeShortcut = shortcut
+
+        if shortcut.isFnOnly || shortcut.usesFnModifier {
+            installFnMonitors(for: shortcut)
+            lastRegisterSucceeded = true
+            AppLog.shared.info("HotKey", "registered \(shortcut.displayString) (fn-monitor mode)")
+            return true
+        }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -196,7 +260,7 @@ final class HotKeyManager {
                 guard let userData else { return noErr }
                 let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
                 DispatchQueue.main.async {
-                    manager.onTogglePause?()
+                    manager.fireToggle()
                 }
                 return noErr
             },
@@ -216,9 +280,11 @@ final class HotKeyManager {
             &hotKeyRef
         )
         if status == noErr {
+            lastRegisterSucceeded = true
             AppLog.shared.info("HotKey", "registered \(shortcut.displayString) (code=\(shortcut.keyCode) mods=\(shortcut.carbonModifiers))")
             return true
         } else {
+            lastRegisterSucceeded = false
             AppLog.shared.warn("HotKey", "register failed status=\(status) for \(shortcut.displayString)")
             return false
         }
@@ -233,5 +299,94 @@ final class HotKeyManager {
             RemoveEventHandler(handler)
             eventHandlerRef = nil
         }
+        if let gm = globalMonitor {
+            NSEvent.removeMonitor(gm)
+            globalMonitor = nil
+        }
+        if let lm = localMonitor {
+            NSEvent.removeMonitor(lm)
+            localMonitor = nil
+        }
+        fnDownAt = nil
+        fnCombinedWithOther = false
+        fnPhysicalHeld = false
+    }
+
+    // MARK: - Fn 监听实现
+
+    private func installFnMonitors(for shortcut: HotKeyShortcut) {
+        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.handleFnMonitorEvent(event, shortcut: shortcut)
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            let consumed = self?.handleFnMonitorEvent(event, shortcut: shortcut) ?? false
+            return consumed ? nil : event
+        }
+    }
+
+    @discardableResult
+    private func handleFnMonitorEvent(_ event: NSEvent, shortcut: HotKeyShortcut) -> Bool {
+        if event.type == .flagsChanged {
+            let isFnKey = (event.keyCode == UInt16(kVK_Function))
+            let hasFnFlag = event.modifierFlags.contains(.function)
+            let otherMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            if isFnKey {
+                if hasFnFlag {
+                    fnPhysicalHeld = true
+                    if shortcut.isFnOnly {
+                        if otherMods.isEmpty {
+                            fnDownAt = Date()
+                            fnCombinedWithOther = false
+                        } else {
+                            fnDownAt = nil
+                            fnCombinedWithOther = true
+                        }
+                    }
+                } else {
+                    fnPhysicalHeld = false
+                    if shortcut.isFnOnly, let downAt = fnDownAt {
+                        let elapsed = Date().timeIntervalSince(downAt)
+                        let cleanTap = !fnCombinedWithOther && elapsed < 0.6 && otherMods.isEmpty
+                        fnDownAt = nil
+                        fnCombinedWithOther = false
+                        if cleanTap {
+                            fireToggle()
+                        }
+                    }
+                }
+            } else if fnDownAt != nil {
+                // 按住 Fn 期间按了其他修饰键 -> 不是单按 Fn
+                fnCombinedWithOther = true
+            }
+            return false
+        }
+
+        if event.type == .keyDown {
+            // 忽略 DirectTextWriter 的合成按键
+            if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DirectTextWriter.syntheticEventTag {
+                return false
+            }
+            if fnDownAt != nil {
+                fnCombinedWithOther = true
+            }
+            if shortcut.usesFnModifier && fnPhysicalHeld {
+                let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                if event.keyCode == UInt16(shortcut.keyCode) && mods == shortcut.cocoaModifiers {
+                    fireToggle()
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func fireToggle() {
+        let now = Date()
+        guard now.timeIntervalSince(lastTriggerTime) >= 0.18 else { return }
+        lastTriggerTime = now
+        AppLog.shared.info("HotKey", "triggered \(activeShortcut.displayString)")
+        onTogglePause?()
     }
 }

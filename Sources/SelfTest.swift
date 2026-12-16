@@ -315,10 +315,13 @@ enum SelfTestRunner {
     }
 
     private static func testHotKeyShortcutFormatting() {
-        expect(HotKeyShortcut.defaultShortcut.displayString == "F1", "默认快捷键为 F1")
+        expect(HotKeyShortcut.defaultShortcut.displayString == "Fn", "默认快捷键为 Fn")
+        expect(HotKeyShortcut.defaultShortcut.isFnOnly, "默认快捷键为单按 Fn 模式")
         expect(HotKeyShortcut.isFunctionKey(122), "F1 识别为功能键")
         expect(!HotKeyShortcut.isFunctionKey(49), "Space 不是功能键")
-        let optSpace = HotKeyShortcut(keyCode: 49, carbonModifiers: 2048) // optionKey = 1 << 11 = 2048
+        let optSpace = HotKeyShortcut(isFnOnly: false, keyCode: 49, carbonModifiers: 2048, usesFnModifier: false)
         expect(optSpace.displayString == "⌥ Space", "自定义组合快捷键格式化正确")
+        let fnSpace = HotKeyShortcut(isFnOnly: false, keyCode: 49, carbonModifiers: 0, usesFnModifier: true)
+        expect(fnSpace.displayString == "Fn Space", "Fn 组合快捷键格式化正确")
     }
 }

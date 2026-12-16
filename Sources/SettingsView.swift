@@ -1,5 +1,6 @@
 import SwiftUI
 import ServiceManagement
+import Carbon
 
 private extension Color {
     /// 居于原深绿 (#1F8A56) 与苹果亮绿 (#34C759) 正中间的清透中绿 (#2FB368)
@@ -270,86 +271,213 @@ private struct SpeechSettingsTab: View {
 
 // MARK: - 快捷键
 
+/// 引用类型录制器：同时监听本地与全局 .keyDown + .flagsChanged，
+/// 完美支持单按 Fn、单按 F1~F19 以及 ⌘/⌥/⌃/⇧/Fn 任意组合键，并实时显示按住的修饰键。
+private final class ShortcutRecorder: ObservableObject {
+    @Published var isRecording = false
+    @Published var liveHint: String = "请按下快捷键…"
+    @Published var statusNote: String?
+
+    private var localMonitor: Any?
+    private var globalMonitor: Any?
+    private var fnPhysicalHeld = false
+    private var fnPressedAlone = false
+    private var lastEventTime: TimeInterval = 0
+
+    func toggle() {
+        if isRecording {
+            stop(reregister: true)
+        } else {
+            start()
+        }
+    }
+
+    func start() {
+        stop(reregister: false)
+        isRecording = true
+        statusNote = nil
+        liveHint = "请按下快捷键…"
+        fnPhysicalHeld = false
+        fnPressedAlone = false
+        lastEventTime = 0
+
+        // 录制期间暂时注销全局热键，防止按原快捷键误触发开关麦克风
+        HotKeyManager.shared.unregister()
+
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self else { return event }
+            let handled = self.handle(event)
+            return handled ? nil : event
+        }
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            _ = self?.handle(event)
+        }
+    }
+
+    func stop(reregister: Bool) {
+        if let lm = localMonitor {
+            NSEvent.removeMonitor(lm)
+            localMonitor = nil
+        }
+        if let gm = globalMonitor {
+            NSEvent.removeMonitor(gm)
+            globalMonitor = nil
+        }
+        fnPhysicalHeld = false
+        fnPressedAlone = false
+        isRecording = false
+        if reregister {
+            HotKeyManager.shared.register(AppConfig.shared.toggleShortcut)
+        }
+    }
+
+    deinit {
+        stop(reregister: false)
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        // 本地与全局监听器若收到同一时间戳事件，去重
+        if event.timestamp == lastEventTime {
+            return event.type == .keyDown
+        }
+        lastEventTime = event.timestamp
+
+        if event.type == .flagsChanged {
+            let isFnKey = (event.keyCode == UInt16(kVK_Function))
+            let hasFn = event.modifierFlags.contains(.function)
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            if isFnKey {
+                if hasFn {
+                    fnPhysicalHeld = true
+                    if mods.isEmpty {
+                        fnPressedAlone = true
+                        liveHint = "Fn（松开确认）"
+                    } else {
+                        fnPressedAlone = false
+                        liveHint = formatHeldModifiers(mods, includeFn: true)
+                    }
+                } else {
+                    fnPhysicalHeld = false
+                    if fnPressedAlone && mods.isEmpty {
+                        finishWith(.fnDefault)
+                        return true
+                    }
+                    fnPressedAlone = false
+                    liveHint = mods.isEmpty ? "请按下快捷键…" : formatHeldModifiers(mods, includeFn: false)
+                }
+            } else {
+                if !mods.isEmpty {
+                    fnPressedAlone = false
+                }
+                let text = formatHeldModifiers(mods, includeFn: fnPhysicalHeld)
+                liveHint = text.isEmpty ? "请按下快捷键…" : text
+            }
+            return false
+        }
+
+        if event.type == .keyDown {
+            fnPressedAlone = false
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            // Esc 取消录制
+            if event.keyCode == 53 && mods.isEmpty && !fnPhysicalHeld {
+                statusNote = nil
+                stop(reregister: true)
+                return true
+            }
+
+            if let shortcut = HotKeyShortcut.fromKeyDown(event: event, fnPhysicalHeld: fnPhysicalHeld) {
+                finishWith(shortcut)
+                return true
+            }
+
+            statusNote = "普通键需配合 ⌘ / ⌥ / ⌃ / Fn 组合，或单按 Fn / F1~F12"
+            NSSound.beep()
+            return true
+        }
+
+        return false
+    }
+
+    private func finishWith(_ shortcut: HotKeyShortcut) {
+        stop(reregister: false)
+        AppConfig.shared.toggleShortcut = shortcut
+        if HotKeyManager.shared.lastRegisterSucceeded {
+            statusNote = nil
+            AppLog.shared.info("HotKey", "user recorded shortcut: \(shortcut.displayString)")
+        } else {
+            statusNote = "「\(shortcut.displayString)」可能被系统占用，建议换一个组合"
+        }
+    }
+
+    private func formatHeldModifiers(_ mods: NSEvent.ModifierFlags, includeFn: Bool) -> String {
+        var parts: [String] = []
+        if includeFn { parts.append("Fn") }
+        var sym = ""
+        if mods.contains(.control) { sym += "⌃" }
+        if mods.contains(.option)  { sym += "⌥" }
+        if mods.contains(.shift)   { sym += "⇧" }
+        if mods.contains(.command) { sym += "⌘" }
+        if !sym.isEmpty { parts.append(sym) }
+        return parts.isEmpty ? "" : "\(parts.joined(separator: " ")) …"
+    }
+}
+
 private struct ShortcutsSettingsTab: View {
     @ObservedObject var config: AppConfig
-    @State private var isRecording = false
-    @State private var eventMonitor: Any?
+    @StateObject private var recorder = ShortcutRecorder()
 
     var body: some View {
         SettingsCard {
-            HStack(spacing: 12) {
-                Text("开关麦克风（暂停 / 恢复）")
-                Spacer()
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    Text("开关麦克风（暂停 / 恢复）")
+                    Spacer()
 
-                Button {
-                    if isRecording {
-                        stopRecording(reregister: true)
-                    } else {
-                        startRecording()
+                    Button {
+                        recorder.toggle()
+                    } label: {
+                        Text(recorder.isRecording ? recorder.liveHint : config.toggleShortcut.displayString)
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundColor(recorder.isRecording ? .suishengAccent : .primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(
+                                recorder.isRecording
+                                ? Color.suishengAccent.opacity(0.14)
+                                : Color.secondary.opacity(0.12)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(recorder.isRecording ? Color.suishengAccent : Color.clear, lineWidth: 1.2)
+                            )
+                            .cornerRadius(6)
                     }
-                } label: {
-                    Text(isRecording ? "请按下快捷键…" : config.toggleShortcut.displayString)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundColor(isRecording ? .suishengAccent : .primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(
-                            isRecording
-                            ? Color.suishengAccent.opacity(0.14)
-                            : Color.secondary.opacity(0.12)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(isRecording ? Color.suishengAccent : Color.clear, lineWidth: 1.2)
-                        )
-                        .cornerRadius(6)
+                    .buttonStyle(.plain)
+
+                    if config.toggleShortcut != .defaultShortcut {
+                        Button("恢复 Fn") {
+                            recorder.stop(reregister: false)
+                            recorder.statusNote = nil
+                            config.toggleShortcut = .defaultShortcut
+                        }
+                        .controlSize(.small)
+                    }
                 }
-                .buttonStyle(.plain)
 
-                if config.toggleShortcut != .defaultShortcut {
-                    Button("恢复 F1") {
-                        stopRecording(reregister: false)
-                        config.toggleShortcut = .defaultShortcut
-                    }
-                    .controlSize(.small)
+                if let note = recorder.statusNote {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundColor(.orange)
                 }
             }
         }
         .onDisappear {
-            if isRecording {
-                stopRecording(reregister: true)
+            if recorder.isRecording {
+                recorder.stop(reregister: true)
             }
-        }
-    }
-
-    private func startRecording() {
-        isRecording = true
-        // 录制期间暂时注销全局快捷键，防止按原快捷键误触发暂停
-        HotKeyManager.shared.unregister()
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Esc 取消录制
-            if event.keyCode == 53 && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
-                stopRecording(reregister: true)
-                return nil
-            }
-            if let shortcut = HotKeyShortcut.from(event: event) {
-                stopRecording(reregister: false)
-                config.toggleShortcut = shortcut
-                return nil
-            }
-            NSSound.beep()
-            return nil
-        }
-    }
-
-    private func stopRecording(reregister: Bool) {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
-        isRecording = false
-        if reregister {
-            HotKeyManager.shared.register(config.toggleShortcut)
         }
     }
 }
@@ -417,7 +545,7 @@ private struct AboutSettingsTab: View {
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("随声").font(.title3).fontWeight(.semibold)
-                    Text("v0.3.6")
+                    Text("v0.3.7")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
