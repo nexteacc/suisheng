@@ -2,8 +2,13 @@ import SwiftUI
 import ServiceManagement
 
 private extension Color {
-    /// 苹果原生系统浅绿（Apple HIG macOS System Green：浅色 #28CD41 / 深色 #32D74B，自动适配深浅模式）
-    static let suishengAccent = Color(nsColor: .systemGreen)
+    /// 克制柔和的中浅绿（浅色 #2EA062 / 深色 #40B274，比原生荧光绿更沉稳耐看）
+    static let suishengAccent = Color(nsColor: NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(srgbRed: 64.0 / 255.0, green: 178.0 / 255.0, blue: 116.0 / 255.0, alpha: 1.0)
+        }
+        return NSColor(srgbRed: 46.0 / 255.0, green: 160.0 / 255.0, blue: 98.0 / 255.0, alpha: 1.0)
+    })
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {
