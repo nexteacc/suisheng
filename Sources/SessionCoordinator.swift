@@ -101,7 +101,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.11 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.12 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
         prewarmIfReady(reason: "launch")
     }
@@ -620,6 +620,16 @@ final class SessionCoordinator: ObservableObject {
                     beginDoubaoStream(engine: .imk)
                     return
                 case .nonEditable(let role):
+                    // 浏览器/Chromium 在未开启深层 AX 树时常把网页内输入框的焦点报成 AXWindow；
+                    // 唤醒一次 AXEnhancedUserInterface 后直接信任已激活的 IMK，绝不误拦正常浏览器输入！
+                    if role == "AXWindow" || role == "AXApplication" {
+                        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                            AutoFocusManager.shared.ensureEnhancedAccessibility(for: pid)
+                        }
+                        AppLog.shared.info("Session", "IMK active in \(frontBundle) (AX reported \(role)) -> trusting active IMK")
+                        beginDoubaoStream(engine: .imk)
+                        return
+                    }
                     logThrottled("IMK active in \(frontBundle) but AX focus is non-editable (\(role)) -> running AutoFocus")
                     // 落入下方 B2 自动找回输入框
                 }
@@ -656,6 +666,12 @@ final class SessionCoordinator: ObservableObject {
             let focused = AutoFocusManager.shared.focusBestInputInFrontmostWindow()
             AppLog.shared.info("Session", "speech (no cursor) frontApp=\(frontBundle) autoFocused=\(focused)")
             guard focused else {
+                // 若 IMK 其实已处于激活状态且 AutoFocus 未找到更优输入框，不锁死用户，降级走 IMK
+                if activeController != nil {
+                    AppLog.shared.info("Session", "AutoFocus found no alternative in \(frontBundle) -> fallback to active IMK")
+                    beginDoubaoStream(engine: .imk)
+                    return
+                }
                 noCursorFlashCount += 1
                 return
             }

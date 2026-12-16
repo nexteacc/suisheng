@@ -73,6 +73,16 @@ final class AutoFocusManager {
         return false
     }
 
+    /// 唤醒指定应用的 Chromium/Electron 辅助功能树（每 PID 仅执行一次）
+    func ensureEnhancedAccessibility(for pid: pid_t) {
+        guard isAccessibilityGranted(), !enhancedPIDs.contains(pid) else { return }
+        if enhancedPIDs.count > 64 { enhancedPIDs.removeAll(keepingCapacity: true) }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        enhancedPIDs.insert(pid)
+    }
+
     /// 毫秒级核验当前系统焦点：
     /// - .editable：明确在普通可编辑输入框内（同步刷新该应用的活控件记忆）
     /// - .securePassword：密码框，绝不写入
@@ -201,12 +211,7 @@ final class AutoFocusManager {
     ) -> Bool {
         let appEl = AXUIElementCreateApplication(pid)
         // 仅对尚未唤醒过的应用设置一次辅助功能树开关，减少重复跨进程 IPC
-        if !enhancedPIDs.contains(pid) {
-            if enhancedPIDs.count > 64 { enhancedPIDs.removeAll(keepingCapacity: true) }
-            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            enhancedPIDs.insert(pid)
-        }
+        ensureEnhancedAccessibility(for: pid)
 
         // 先拿聚焦窗口，拿不到（后台未激活软件常见）再拿主窗口或第一个可见窗口
         let window: AXUIElement? = copyElementAttribute(appEl, attribute: kAXFocusedWindowAttribute as String)
@@ -482,12 +487,20 @@ final class AutoFocusManager {
                (windowFrame.isEmpty || windowFrame.intersects(frame)) {
                 let subrole = stringAttribute(el, attribute: kAXSubroleAttribute as String) ?? ""
                 let desc = (stringAttribute(el, attribute: kAXDescriptionAttribute as String) ?? "").lowercased()
+                let title = (stringAttribute(el, attribute: kAXTitleAttribute as String) ?? "").lowercased()
                 let placeholder = (stringAttribute(el, attribute: "AXPlaceholderValue") ?? "").lowercased()
-                let isSearch = (subrole == "AXSearchField")
+                let isTopSingleLineBar = (role == (kAXTextFieldRole as String))
+                    && !windowFrame.isEmpty
+                    && (frame.minY - windowFrame.minY) < 95
+                    && frame.height <= 42
+                let isSearchOrAddress = (subrole == "AXSearchField")
                     || (role == "AXSearchField")
+                    || isTopSingleLineBar
                     || desc.contains("search") || desc.contains("搜索")
-                    || placeholder.contains("search") || placeholder.contains("搜索")
-                results.append((el, InputCandidate(role: role, subrole: subrole, frame: frame, isSearch: isSearch)))
+                    || desc.contains("address") || desc.contains("url") || desc.contains("地址") || desc.contains("网址")
+                    || title.contains("address") || title.contains("地址")
+                    || placeholder.contains("search") || placeholder.contains("搜索") || placeholder.contains("网址")
+                results.append((el, InputCandidate(role: role, subrole: subrole, frame: frame, isSearch: isSearchOrAddress)))
                 continue
             }
 
@@ -560,9 +573,10 @@ final class AutoFocusManager {
             "AXSearchField"
         ]
         if textRoles.contains(role) {
-            var settable: DarwinBoolean = false
-            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success {
-                return settable.boolValue
+            // 注意：Chromium/浏览器（如 Polar）的地址栏与网页输入框常返回 AXValue settable=false，
+            // 不能因此误判为不可编辑；仅当明确声明 AXEditable == false 时才视为只读。
+            if let explicitEditable = boolAttribute(el, attribute: "AXEditable"), !explicitEditable {
+                return false
             }
             return true
         }
