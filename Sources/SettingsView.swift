@@ -545,7 +545,7 @@ private struct AboutSettingsTab: View {
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("随声").font(.title3).fontWeight(.semibold)
-                    Text("v0.3.7")
+                    Text("v0.3.8")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

@@ -28,6 +28,7 @@ enum SelfTestRunner {
         testCoordinatorStateMachineNoRecursion()
         testDirectDiffEngineStreamingAndCorrections()
         testHotKeyShortcutFormatting()
+        testPCMRingBufferWraparound()
 
         if failures.isEmpty {
             print("== 全部通过 ==")
@@ -323,5 +324,18 @@ enum SelfTestRunner {
         expect(optSpace.displayString == "⌥ Space", "自定义组合快捷键格式化正确")
         let fnSpace = HotKeyShortcut(isFnOnly: false, keyCode: 49, carbonModifiers: 0, usesFnModifier: true)
         expect(fnSpace.displayString == "Fn Space", "Fn 组合快捷键格式化正确")
+    }
+
+    private static func testPCMRingBufferWraparound() {
+        var ring = PCMByteRingBuffer(capacity: 8)
+        ring.append(Data([1, 2, 3, 4, 5]))
+        expect(ring.count == 5, "RingBuffer 未满计数正确")
+        ring.append(Data([6, 7, 8, 9, 10]))
+        expect(ring.count == 8, "RingBuffer 溢出后截断容量正确")
+        let out = ring.consumeAll()
+        expect(Array(out) == [3, 4, 5, 6, 7, 8, 9, 10], "RingBuffer 环形回绕顺序准确")
+        expect(ring.count == 0, "RingBuffer consumeAll 后清空")
+        ring.append(Data([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]))
+        expect(Array(ring.consumeAll()) == [12, 13, 14, 15, 16, 17, 18, 19], "RingBuffer 单次超容量写入保留尾部")
     }
 }

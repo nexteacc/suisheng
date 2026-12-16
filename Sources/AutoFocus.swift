@@ -11,6 +11,8 @@ final class AutoFocusManager {
     private(set) var lastSyntheticActionTime: Date = .distantPast
     /// 记录最近一次是否命中的是常用聊天软件底部输入区兜底点击
     private(set) var didClickKnownChatComposer: Bool = false
+    /// 已开启过 AXEnhancedUserInterface 的应用 PID 缓存，避免每次重复跨进程 IPC
+    private var enhancedPIDs: Set<pid_t> = []
 
     /// 常见聊天软件：如果其自定义界面未向 AX 暴露底部聊天框，则按窗口底部安全区点击（点击前会校验非按钮/非弹窗）
     private let knownChatBundleIDs: Set<String> = [
@@ -143,9 +145,13 @@ final class AutoFocusManager {
         activateApp: Bool
     ) -> Bool {
         let appEl = AXUIElementCreateApplication(pid)
-        // 叫醒 Electron / Chromium / 飞书 / Zalo 等应用的辅助功能树
-        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        // 仅对尚未唤醒过的应用设置一次辅助功能树开关，减少重复跨进程 IPC
+        if !enhancedPIDs.contains(pid) {
+            if enhancedPIDs.count > 64 { enhancedPIDs.removeAll(keepingCapacity: true) }
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            enhancedPIDs.insert(pid)
+        }
 
         // 先拿聚焦窗口，拿不到（后台未激活软件常见）再拿主窗口或第一个可见窗口
         let window: AXUIElement? = copyElementAttribute(appEl, attribute: kAXFocusedWindowAttribute as String)
@@ -442,14 +448,15 @@ final class AutoFocusManager {
     }
 
     private func isEditableTextElement(_ el: AXUIElement) -> Bool {
-        // 永远跳过密码输入框
-        if isSecurePasswordField(el) {
-            return false
-        }
+        // 单次读取 role + subrole，既跳过密码框又避免重复 AX IPC
+        let role = stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
+        if role == "AXSecureTextField" { return false }
+        let subrole = stringAttribute(el, attribute: kAXSubroleAttribute as String) ?? ""
+        if subrole == "AXSecureTextField" { return false }
+
         if let enabled = boolAttribute(el, attribute: kAXEnabledAttribute as String), !enabled {
             return false
         }
-        let role = stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
         let textRoles: Set<String> = [
             kAXTextAreaRole as String,
             kAXTextFieldRole as String,

@@ -9,7 +9,74 @@ struct AudioInputDevice: Identifiable, Equatable {
     let name: String
 }
 
-/// 麦克风采集器：AVAudioEngine 持续收音，转为 16 kHz / 单声道 / 16-bit PCM，带 300ms 环形缓存
+/// 固定容量 O(1) 字节环形缓冲区（用于 300ms 预录音频，消除每 20ms 一次的 O(N) 内存搬移）
+struct PCMByteRingBuffer {
+    private var storage: [UInt8]
+    private var writeIndex: Int = 0
+    private(set) var count: Int = 0
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        self.storage = [UInt8](repeating: 0, count: self.capacity)
+    }
+
+    mutating func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeBytes { raw in
+            guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let n = data.count
+            if n >= capacity {
+                let startOffset = n - capacity
+                storage.withUnsafeMutableBufferPointer { dst in
+                    dst.baseAddress!.update(from: src.advanced(by: startOffset), count: capacity)
+                }
+                writeIndex = 0
+                count = capacity
+                return
+            }
+
+            let firstPart = min(n, capacity - writeIndex)
+            storage.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.advanced(by: writeIndex).update(from: src, count: firstPart)
+                let secondPart = n - firstPart
+                if secondPart > 0 {
+                    dst.baseAddress!.update(from: src.advanced(by: firstPart), count: secondPart)
+                }
+            }
+            writeIndex = (writeIndex + n) % capacity
+            count = min(capacity, count + n)
+        }
+    }
+
+    mutating func consumeAll() -> Data {
+        guard count > 0 else { return Data() }
+        var out = Data(count: count)
+        let readIndex = (writeIndex - count + capacity) % capacity
+        let firstPart = min(count, capacity - readIndex)
+        let secondPart = count - firstPart
+
+        out.withUnsafeMutableBytes { raw in
+            let dst = raw.bindMemory(to: UInt8.self).baseAddress!
+            storage.withUnsafeBufferPointer { src in
+                dst.update(from: src.baseAddress!.advanced(by: readIndex), count: firstPart)
+                if secondPart > 0 {
+                    dst.advanced(by: firstPart).update(from: src.baseAddress!, count: secondPart)
+                }
+            }
+        }
+        clear()
+        return out
+    }
+
+    mutating func clear() {
+        writeIndex = 0
+        count = 0
+    }
+}
+
+/// 麦克风采集器：AVAudioEngine 持续收音，转为 16 kHz / 单声道 / 16-bit PCM，带 O(1) 300ms 环形缓存
+/// 支持快速启停（暂停时仅停流灭橙灯、不销毁硬件图，恢复开麦大幅提速）
 final class MicCapture {
     /// 20ms 帧回调（640 字节，16kHz 16-bit mono）
     var onPCMFrame: ((Data) -> Void)?
@@ -20,14 +87,15 @@ final class MicCapture {
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat!
     private var pcmAccumulator = Data()
-    private var preRollBuffer = Data()
+    private var accumulatorReadOffset: Int = 0
+    private var preRollRing = PCMByteRingBuffer(capacity: 9600) // 300ms @ 16kHz * 2B
     private var loggedFirstFrame = false
     private var startRequestedAt: Date?
     private var activeDeviceUID: String = ""
+    private var graphPrepared = false
+    private var configChangeObserver: NSObjectProtocol?
     private(set) var isRunning = false
 
-    /// 300ms @ 16kHz * 2 bytes = 9600 bytes
-    private let maxPreRollBytes = 9600
     /// 20ms @ 16kHz * 2 bytes = 640 bytes
     private let frameBytes = 640
 
@@ -38,6 +106,30 @@ final class MicCapture {
             channels: 1,
             interleaved: true
         )!
+        pcmAccumulator.reserveCapacity(4096)
+
+        // 若耳机/蓝牙麦克风热插拔导致音频硬件配置变化，下次开麦自动重建图
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.audioQueue.async {
+                guard let self else { return }
+                let wasRunning = self.isRunning
+                let uid = self.activeDeviceUID
+                self.stopLocked(resetGraph: true)
+                if wasRunning {
+                    self.startLocked(preferredDeviceUID: uid, forceRebuild: true)
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     static func authorizationStatus() -> AVAuthorizationStatus {
@@ -69,7 +161,6 @@ final class MicCapture {
 
         var results: [AudioInputDevice] = []
         for devID in deviceIDs {
-            // 检查是否有输入声道
             var streamAddress = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreamConfiguration,
                 mScope: kAudioDevicePropertyScopeInput,
@@ -127,7 +218,7 @@ final class MicCapture {
             if self.isRunning && !forceRestart && self.activeDeviceUID == preferredDeviceUID {
                 return
             }
-            self.startLocked(preferredDeviceUID: preferredDeviceUID)
+            self.startLocked(preferredDeviceUID: preferredDeviceUID, forceRebuild: forceRestart)
         }
     }
 
@@ -135,19 +226,54 @@ final class MicCapture {
         ensureRunning(preferredDeviceUID: preferredDeviceUID, forceRestart: true)
     }
 
-    private func startLocked(preferredDeviceUID: String) {
+    /// 停止麦克风采集（橙色麦克风指示灯立即熄灭）。
+    /// resetGraph = false 时保留已编译的音频图，下次按 Fn 开麦大幅提速。
+    func stop(resetGraph: Bool = false) {
+        audioQueue.async { [weak self] in
+            self?.stopLocked(resetGraph: resetGraph)
+        }
+    }
+
+    /// 取出最近 300ms 缓存（开口触发时一次性补发，避免丢第一个字）
+    func consumePreRoll() -> Data {
+        audioQueue.sync {
+            preRollRing.consumeAll()
+        }
+    }
+
+    // MARK: - Internal (audioQueue)
+
+    private func startLocked(preferredDeviceUID: String, forceRebuild: Bool) {
         self.startRequestedAt = Date()
-        self.stopLocked()
 
         guard Self.authorizationStatus() == .authorized else {
             self.onError?("尚未获得麦克风权限")
             return
         }
 
+        // 快速路径：音频图与转换器已就绪且未切换设备 -> 直接 engine.start()，跳过硬件图重建
+        if !forceRebuild && graphPrepared && converter != nil && activeDeviceUID == preferredDeviceUID {
+            pcmAccumulator.removeAll(keepingCapacity: true)
+            accumulatorReadOffset = 0
+            preRollRing.clear()
+            loggedFirstFrame = false
+            do {
+                try engine.start()
+                isRunning = true
+                let openMs = startRequestedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+                AppLog.shared.info("Mic", "started(fast) openMs=\(openMs)ms prefUID=\(preferredDeviceUID.isEmpty ? "default" : preferredDeviceUID)")
+                return
+            } catch {
+                AppLog.shared.warn("Mic", "fast start failed (\(error.localizedDescription)) -> rebuilding graph")
+            }
+        }
+
+        // 完整重建路径
+        stopLocked(resetGraph: true)
+
         let inputNode = self.engine.inputNode
         self.activeDeviceUID = preferredDeviceUID
 
-        // 如果用户指定了特定麦克风，尝试绑定到 inputNode 的 AudioUnit
         if !preferredDeviceUID.isEmpty,
            let device = Self.listInputDevices().first(where: { $0.uid == preferredDeviceUID }),
            let audioUnit = inputNode.audioUnit {
@@ -162,68 +288,60 @@ final class MicCapture {
             )
         }
 
-            // 注：在部分 Intel Mac 上无播放节点直接开 setVoiceProcessingEnabled(true) 会导致回调全 0 静音，
-            // 因此采用最稳定的原生 AVAudioEngine 采集路径，确保任何机型都能稳定拿到真实语音。
-            let hwFormat = inputNode.outputFormat(forBus: 0)
-            guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-                AppLog.shared.error("Mic", "invalid hwFormat: rate=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount)")
-                self.onError?("当前麦克风不可用")
-                return
-            }
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+            AppLog.shared.error("Mic", "invalid hwFormat: rate=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount)")
+            self.onError?("当前麦克风不可用")
+            return
+        }
 
-            guard let conv = AVAudioConverter(from: hwFormat, to: self.targetFormat) else {
-                AppLog.shared.error("Mic", "failed to create AVAudioConverter")
-                self.onError?("无法初始化音频采样率转换器")
-                return
-            }
-            self.converter = conv
-            self.pcmAccumulator.removeAll()
-            self.preRollBuffer.removeAll()
-            self.loggedFirstFrame = false
+        guard let conv = AVAudioConverter(from: hwFormat, to: self.targetFormat) else {
+            AppLog.shared.error("Mic", "failed to create AVAudioConverter")
+            self.onError?("无法初始化音频采样率转换器")
+            return
+        }
+        self.converter = conv
+        self.pcmAccumulator.removeAll(keepingCapacity: true)
+        self.accumulatorReadOffset = 0
+        self.preRollRing.clear()
+        self.loggedFirstFrame = false
 
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                self?.handleTapBuffer(buffer)
-            }
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            self?.handleTapBuffer(buffer)
+        }
 
-            do {
-                self.engine.prepare()
-                try self.engine.start()
-                self.isRunning = true
-                let openMs = self.startRequestedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
-                AppLog.shared.info("Mic", "started openMs=\(openMs)ms rate=\(Int(hwFormat.sampleRate)) ch=\(hwFormat.channelCount) prefUID=\(preferredDeviceUID.isEmpty ? "default" : preferredDeviceUID)")
-            } catch {
-                inputNode.removeTap(onBus: 0)
-                AppLog.shared.error("Mic", "start failed: \(error.localizedDescription)")
-                self.onError?("启动麦克风失败：\(error.localizedDescription)")
-            }
-    }
-
-    func stop() {
-        audioQueue.async { [weak self] in
-            self?.stopLocked()
+        do {
+            self.engine.prepare()
+            try self.engine.start()
+            self.graphPrepared = true
+            self.isRunning = true
+            let openMs = self.startRequestedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+            AppLog.shared.info("Mic", "started openMs=\(openMs)ms rate=\(Int(hwFormat.sampleRate)) ch=\(hwFormat.channelCount) prefUID=\(preferredDeviceUID.isEmpty ? "default" : preferredDeviceUID)")
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            self.graphPrepared = false
+            AppLog.shared.error("Mic", "start failed: \(error.localizedDescription)")
+            self.onError?("启动麦克风失败：\(error.localizedDescription)")
         }
     }
 
-    /// 取出最近 300ms 缓存（开口触发时一次性补发，避免丢第一个字）
-    func consumePreRoll() -> Data {
-        audioQueue.sync {
-            let data = preRollBuffer
-            preRollBuffer.removeAll(keepingCapacity: true)
-            return data
-        }
-    }
-
-    private func stopLocked() {
+    private func stopLocked(resetGraph: Bool) {
         if isRunning {
-            engine.inputNode.removeTap(onBus: 0)
             engine.stop()
-            engine.reset()
             isRunning = false
-            AppLog.shared.info("Mic", "stopped")
+            AppLog.shared.info("Mic", "stopped\(resetGraph ? "(reset)" : "(fast)")")
         }
-        converter = nil
-        pcmAccumulator.removeAll()
-        preRollBuffer.removeAll()
+        if resetGraph {
+            if graphPrepared {
+                engine.inputNode.removeTap(onBus: 0)
+            }
+            engine.reset()
+            graphPrepared = false
+            converter = nil
+        }
+        pcmAccumulator.removeAll(keepingCapacity: true)
+        accumulatorReadOffset = 0
+        preRollRing.clear()
     }
 
     private func handleTapBuffer(_ inputBuffer: AVAudioPCMBuffer) {
@@ -262,22 +380,28 @@ final class MicCapture {
             }
 
             let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
-            let chunk = Data(bytes: chData[0], count: byteCount)
+            self.pcmAccumulator.append(UnsafeBufferPointer(start: chData[0], count: Int(outBuffer.frameLength)))
 
-            self.pcmAccumulator.append(chunk)
-            while self.pcmAccumulator.count >= self.frameBytes {
-                let frame = self.pcmAccumulator.prefix(self.frameBytes)
-                self.pcmAccumulator.removeFirst(self.frameBytes)
-                let frameData = Data(frame)
+            while self.pcmAccumulator.count - self.accumulatorReadOffset >= self.frameBytes {
+                let start = self.accumulatorReadOffset
+                let end = start + self.frameBytes
+                let frameData = self.pcmAccumulator.subdata(in: start..<end)
+                self.accumulatorReadOffset = end
 
-                // 更新 300ms 预录缓冲
-                self.preRollBuffer.append(frameData)
-                if self.preRollBuffer.count > self.maxPreRollBytes {
-                    self.preRollBuffer.removeFirst(self.preRollBuffer.count - self.maxPreRollBytes)
-                }
-
+                // O(1) 写入 300ms 环形预录缓冲
+                self.preRollRing.append(frameData)
                 self.onPCMFrame?(frameData)
             }
+
+            // 惰性回收已读前缀，避免每帧 O(N) 搬运
+            if self.accumulatorReadOffset == self.pcmAccumulator.count {
+                self.pcmAccumulator.removeAll(keepingCapacity: true)
+                self.accumulatorReadOffset = 0
+            } else if self.accumulatorReadOffset >= 4096 {
+                self.pcmAccumulator.removeSubrange(0..<self.accumulatorReadOffset)
+                self.accumulatorReadOffset = 0
+            }
+            _ = byteCount
         }
     }
 }

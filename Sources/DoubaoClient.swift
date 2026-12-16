@@ -4,6 +4,8 @@ import Foundation
 final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     /// 建连成功回调：参数为 (是否命中热备连接, 建连耗时 ms)
     var onConnected: ((Bool, Int) -> Void)?
+    /// 热备连接因 TTL 或服务端空闲超时被清理时回调（供协调器在用户活跃时无缝补热备）
+    var onPrewarmExpired: (() -> Void)?
     /// 原子返回（本次新定稿的句子列表, 当前未定稿预览文本）
     var onTranscriptUpdate: (([String], String) -> Void)?
     var onSessionFinished: (() -> Void)?
@@ -265,7 +267,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             if self.warmTask === webSocketTask {
-                self.clearWarmTaskLocked(reason: "serverClose(\(closeCode.rawValue))")
+                self.clearWarmTaskLocked(reason: "serverClose(\(closeCode.rawValue))", notifyExpired: true)
                 return
             }
             guard self.webSocketTask === webSocketTask else { return }
@@ -289,7 +291,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             if self.warmTask === task {
-                self.clearWarmTaskLocked(reason: "error")
+                self.clearWarmTaskLocked(reason: "error", notifyExpired: true)
                 return
             }
             guard self.webSocketTask === task else { return }
@@ -345,29 +347,27 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
                 enablePunc: activeEnablePunc,
                 enableDDC: activeEnableDDC
             )
+            // 流水线发送：FullClientRequest 与首批预录音频直接按 FIFO 连续入队，不再干等 initPacket 回调
             task.send(.data(initPacket)) { [weak self] error in
-                guard let self else { return }
+                guard let self, let error else { return }
                 self.queue.async {
                     guard self.webSocketTask === task, !self.isClosing else { return }
-                    if let error {
-                        if self.tryFallbackFromStalePrewarmLocked(reason: "initSendFailed: \(error.localizedDescription)") {
-                            return
-                        }
-                        self.onError?("发送配置包失败：\(error.localizedDescription)")
-                        self.disconnectActiveLocked()
+                    if self.tryFallbackFromStalePrewarmLocked(reason: "initSendFailed: \(error.localizedDescription)") {
                         return
                     }
-                    self.isConnected = true
-                    let connectMs = Int(Date().timeIntervalSince(self.connectStartedAt) * 1000)
-                    AppLog.shared.info("Doubao", "connected in \(connectMs)ms prewarm=\(self.activeUsedPrewarm ? "hit" : "miss") flushing=\(self.pendingAudioChunks.count)")
-                    self.onConnected?(self.activeUsedPrewarm, connectMs)
-                    for chunk in self.pendingAudioChunks {
-                        self.sendAudioPacketLocked(chunk, isLast: false)
-                    }
-                    self.pendingAudioChunks.removeAll()
-                    self.receiveLoopLocked()
+                    self.onError?("发送配置包失败：\(error.localizedDescription)")
+                    self.disconnectActiveLocked()
                 }
             }
+            self.isConnected = true
+            let connectMs = Int(Date().timeIntervalSince(self.connectStartedAt) * 1000)
+            AppLog.shared.info("Doubao", "connected in \(connectMs)ms prewarm=\(self.activeUsedPrewarm ? "hit" : "miss") flushing=\(self.pendingAudioChunks.count)")
+            self.onConnected?(self.activeUsedPrewarm, connectMs)
+            for chunk in self.pendingAudioChunks {
+                self.sendAudioPacketLocked(chunk, isLast: false)
+            }
+            self.pendingAudioChunks.removeAll()
+            self.receiveLoopLocked()
         } catch {
             self.onError?("构建配置包失败：\(error.localizedDescription)")
             self.disconnectActiveLocked()
@@ -395,13 +395,13 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     private func scheduleWarmExpiryLocked() {
         warmExpireWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.clearWarmTaskLocked(reason: "ttl")
+            self?.clearWarmTaskLocked(reason: "ttl", notifyExpired: true)
         }
         warmExpireWork = work
         queue.asyncAfter(deadline: .now() + prewarmTTL, execute: work)
     }
 
-    private func clearWarmTaskLocked(reason: String) {
+    private func clearWarmTaskLocked(reason: String, notifyExpired: Bool = false) {
         warmExpireWork?.cancel()
         warmExpireWork = nil
         if let task = warmTask {
@@ -410,6 +410,9 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
             warmStartedAt = nil
             task.cancel(with: .normalClosure, reason: nil)
             AppLog.shared.info("Doubao", "prewarm cleared reason=\(reason)")
+            if notifyExpired && webSocketTask == nil {
+                onPrewarmExpired?()
+            }
         }
     }
 

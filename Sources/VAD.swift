@@ -1,6 +1,7 @@
 import Foundation
+import Accelerate
 
-/// 轻量本地近场人声检测（纯规则：自适应底噪 + 近场能量底线 + 信噪比 SNR + 过零率，无 AI 模型，不联网）
+/// 轻量本地近场人声检测（Accelerate vDSP SIMD 向量化 + 自适应底噪 + 近场门控 + SNR + 过零率）
 /// 期望输入：16 kHz、单声道、16-bit 有符号 PCM，每帧 20ms（320 采样 / 640 字节）
 final class VoiceActivityDetector {
     /// 灵敏度 0.0（严格近场，抗杂音）~ 1.0（轻声也能触发）
@@ -9,6 +10,7 @@ final class VoiceActivityDetector {
     private var noiseFloorRMS: Double = 0.003
     private var consecutiveSpeechFrames: Int = 0
     private var consecutiveSilenceFrames: Int = 0
+    private var floatScratch: [Float] = [Float](repeating: 0, count: 320)
     private(set) var isSpeaking: Bool = false
 
     private let speechTriggerFrames = 3      // 连续 60ms 判为开始说话
@@ -27,24 +29,31 @@ final class VoiceActivityDetector {
         let sampleCount = pcm16.count / 2
         guard sampleCount > 0 else { return isSpeaking }
 
-        var sumSquares: Double = 0
+        if floatScratch.count < sampleCount {
+            floatScratch = [Float](repeating: 0, count: sampleCount)
+        }
+
+        var rmsFloat: Float = 0
         var zeroCrossings: Int = 0
-        var prevSign: Bool = false
 
         pcm16.withUnsafeBytes { raw in
-            let samples = raw.bindMemory(to: Int16.self)
-            for i in 0..<sampleCount {
-                let s = Double(samples[i]) / 32768.0
-                sumSquares += s * s
-                let sign = samples[i] >= 0
-                if i > 0 && sign != prevSign {
+            guard let base = raw.bindMemory(to: Int16.self).baseAddress else { return }
+
+            // SIMD 向量化：Int16 -> Float 并直接计算 RMS，免去标量平方累加循环
+            vDSP_vflt16(base, 1, &floatScratch, 1, vDSP_Length(sampleCount))
+            vDSP_rmsqv(floatScratch, 1, &rmsFloat, vDSP_Length(sampleCount))
+
+            var prevSign = base[0] >= 0
+            for i in 1..<sampleCount {
+                let sign = base[i] >= 0
+                if sign != prevSign {
                     zeroCrossings += 1
+                    prevSign = sign
                 }
-                prevSign = sign
             }
         }
 
-        let rms = sqrt(sumSquares / Double(sampleCount))
+        let rms = Double(rmsFloat) / 32768.0
         let zcr = Double(zeroCrossings) / Double(sampleCount)
 
         // 近场门控（平衡灵敏度与抗远场杂音）：
