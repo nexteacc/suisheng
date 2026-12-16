@@ -101,7 +101,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.9 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.10 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
         prewarmIfReady(reason: "launch")
     }
@@ -592,31 +592,54 @@ final class SessionCoordinator: ObservableObject {
             return
         }
 
-        // 情况 A：IMK 输入法通道已连接（光标已在输入框里）
+        let axOK = AutoFocusManager.shared.isAccessibilityGranted()
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"
+
+        // 情况 A：IMK 输入法通道已连接
         if activeController != nil {
             if recentRealKeyIdle() < 0.35 {
                 logThrottled("speech skipped: real keyDown active")
                 return
             }
-            AppLog.shared.info("Session", "speech detected -> IMK controller ready, begin stream")
-            beginDoubaoStream(engine: .imk)
-            return
+
+            // 交叉核验：Electron / 浏览器点空白处或侧边栏后，屏幕已无闪烁光标但 IMK 仍假激活；
+            // 若 AX 明确确认当前焦点不是输入框（如 AXWebArea/AXGroup/AXStaticText），先走 AutoFocus 找回输入框！
+            if axOK {
+                switch AutoFocusManager.shared.verifyCurrentFocus() {
+                case .editable:
+                    AppLog.shared.info("Session", "speech detected -> IMK + AX verified editable focus, begin stream")
+                    beginDoubaoStream(engine: .imk)
+                    return
+                case .securePassword:
+                    logThrottled("speech skipped: secure password field")
+                    return
+                case .unavailable:
+                    // 部分自绘软件不暴露 AX 焦点，照常信任 IMK，避免误伤
+                    AppLog.shared.info("Session", "speech detected -> IMK controller ready (AX unavailable), begin stream")
+                    beginDoubaoStream(engine: .imk)
+                    return
+                case .nonEditable(let role):
+                    AppLog.shared.info("Session", "IMK active in \(frontBundle) but AX focus is non-editable (\(role)) -> running AutoFocus")
+                    // 落入下方 B2 自动找回输入框
+                }
+            } else {
+                AppLog.shared.info("Session", "speech detected -> IMK controller ready, begin stream")
+                beginDoubaoStream(engine: .imk)
+                return
+            }
         }
 
-        let axOK = AutoFocusManager.shared.isAccessibilityGranted()
-        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"
-
-        // 情况 B：IMK 尚未连接（例如 Electron / Antigravity / 微信长期运行缓存了旧端口），但辅助功能已开启
+        // 情况 B：IMK 尚未连接，或 IMK 假激活（鼠标点在空白处/侧边栏导致屏幕无闪烁光标），且辅助功能已开启
         if axOK {
             // B1. 光标其实已经在可编辑输入框里 -> 0 等待，直接用 DirectUnicode 引擎开始实时书写！
-            if AutoFocusManager.shared.isFocusedElementEditable() {
+            if activeController == nil && AutoFocusManager.shared.isFocusedElementEditable() {
                 if recentRealKeyIdle() < 0.35 { return }
                 AppLog.shared.info("Session", "speech detected -> AX confirmed editable focus in \(frontBundle), begin DirectUnicode stream")
                 beginDoubaoStream(engine: .directUnicode)
                 return
             }
 
-            // B2. 当前没光标 -> 若开启了「自动进入输入框」，自动聚焦悬停框 / 当前窗口 / 屏幕最上层可见窗口的输入框
+            // B2. 当前没光标 -> 若开启了「自动进入输入框」，优先用活 AXUIElement 记忆找回，再 24 层深搜
             guard config.autoFocusInputBox else {
                 noCursorFlashCount += 1
                 return
@@ -636,19 +659,32 @@ final class SessionCoordinator: ObservableObject {
                 return
             }
 
-            // 等待 110ms 让目标窗口完成聚焦：如果 IMK 激活了就走 IMK，否则只要确认输入框已聚焦就无缝走 DirectUnicode！
+            // 等待 110ms 让目标窗口完成聚焦：核验真落到输入框后再开始书写，避免往空白区空写
             waitingForActivation = true
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.waitingForActivation else { return }
                 self.waitingForActivation = false
-                if self.activeController != nil {
-                    self.beginDoubaoStream(engine: .imk)
-                } else if AutoFocusManager.shared.isFocusedElementEditable() || AutoFocusManager.shared.didClickKnownChatComposer {
-                    AppLog.shared.info("Session", "focus settled -> begin DirectUnicode stream in \(frontBundle)")
-                    self.beginDoubaoStream(engine: .directUnicode)
-                } else {
+                let focusCheck = AutoFocusManager.shared.verifyCurrentFocus()
+                let landedOnEditable: Bool
+                switch focusCheck {
+                case .editable:
+                    landedOnEditable = true
+                case .unavailable:
+                    landedOnEditable = (self.activeController != nil || AutoFocusManager.shared.didClickKnownChatComposer)
+                case .nonEditable, .securePassword:
+                    landedOnEditable = AutoFocusManager.shared.didClickKnownChatComposer
+                }
+
+                guard landedOnEditable else {
                     AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
                     self.noCursorFlashCount += 1
+                    return
+                }
+                if self.activeController != nil {
+                    self.beginDoubaoStream(engine: .imk)
+                } else {
+                    AppLog.shared.info("Session", "focus settled -> begin DirectUnicode stream in \(frontBundle)")
+                    self.beginDoubaoStream(engine: .directUnicode)
                 }
             }
             activationTimer = work
@@ -718,6 +754,7 @@ final class SessionCoordinator: ObservableObject {
         } else {
             perfAppBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
         }
+        AutoFocusManager.shared.rememberCurrentEditableFocusIfAny()
         AppLog.shared.info("Session", "beginDoubaoStream app=\(perfAppBundleID) engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
         finishFallbackTimer?.cancel()
         finishFallbackTimer = nil

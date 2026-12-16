@@ -25,6 +25,22 @@ final class AutoFocusManager {
         "com.tinyspeck.slackmacgap"
     ]
 
+    /// 跨任意窗口尺寸通用的「活输入框记忆」：存的是系统活 AXUIElement 句柄而非死坐标，
+    /// 窗口从全屏缩小、拖动或分屏后，每次都会实时读取它的最新屏幕位置。
+    private struct RememberedInput {
+        let element: AXUIElement
+        let savedAt: Date
+    }
+    private var rememberedInputs: [pid_t: RememberedInput] = [:]
+
+    /// 当前系统焦点的三态核验结果（用于在 Electron/浏览器假占 IMK 通道时识别是否真的有闪烁光标）
+    enum FocusVerification {
+        case editable(AXUIElement)
+        case securePassword
+        case nonEditable(String)
+        case unavailable
+    }
+
     /// 候选输入框（也供自检测试排序逻辑）
     struct InputCandidate {
         let role: String
@@ -51,13 +67,52 @@ final class AutoFocusManager {
 
     /// 当前系统焦点是否已经位于某个可编辑（且非密码）输入框中
     func isFocusedElementEditable() -> Bool {
-        guard isAccessibilityGranted() else { return false }
+        if case .editable = verifyCurrentFocus() {
+            return true
+        }
+        return false
+    }
+
+    /// 毫秒级核验当前系统焦点：
+    /// - .editable：明确在普通可编辑输入框内（同步刷新该应用的活控件记忆）
+    /// - .securePassword：密码框，绝不写入
+    /// - .nonEditable：明确点在了空白区/聊天记录/侧边栏等非输入框元素上（识破 Electron 假激活）
+    /// - .unavailable：未授辅助功能或目标软件未暴露 AX 焦点（不误伤，照常信任 IMK）
+    func verifyCurrentFocus() -> FocusVerification {
+        guard isAccessibilityGranted() else { return .unavailable }
         let sysWide = AXUIElementCreateSystemWide()
         guard let focused = copyElementAttribute(sysWide, attribute: kAXFocusedUIElementAttribute as String) else {
-            return false
+            return .unavailable
         }
-        if isSecurePasswordField(focused) { return false }
-        return isEditableTextElement(focused)
+        if isSecurePasswordField(focused) {
+            return .securePassword
+        }
+        if isEditableTextElement(focused) {
+            rememberElementIfValid(focused)
+            return .editable(focused)
+        }
+        let role = stringAttribute(focused, attribute: kAXRoleAttribute as String) ?? "unknown"
+        return .nonEditable(role)
+    }
+
+    /// 记录当前已成功写入的输入框活句柄，供后续点空白处失焦时 <1ms 秒找回（任意窗口尺寸通用）
+    func rememberCurrentEditableFocusIfAny() {
+        guard isAccessibilityGranted() else { return }
+        let sysWide = AXUIElementCreateSystemWide()
+        guard let focused = copyElementAttribute(sysWide, attribute: kAXFocusedUIElementAttribute as String),
+              !isSecurePasswordField(focused),
+              isEditableTextElement(focused) else { return }
+        rememberElementIfValid(focused)
+    }
+
+    private func rememberElementIfValid(_ el: AXUIElement) {
+        guard let pid = pidOfElement(el),
+              let frame = frameOfElement(el),
+              frame.width >= 30, frame.height >= 16 else { return }
+        if rememberedInputs.count > 48 {
+            rememberedInputs.removeAll(keepingCapacity: true)
+        }
+        rememberedInputs[pid] = RememberedInput(element: el, savedAt: Date())
     }
 
     /// 尝试把光标放入当前眼前最合理的输入框中。
@@ -169,11 +224,19 @@ final class AutoFocusManager {
         let winFrame = frameOfElement(window) ?? .zero
         guard winFrame.width >= 200, winFrame.height >= 120 else { return false }
 
-        let found = collectEditableElements(in: window, windowFrame: winFrame, maxNodes: 260, maxDepth: 12)
+        // 优先尝试该应用上次成功写入的活 AXUIElement 记忆（实时查当前位置，全屏/缩放/拖动均通用，<1ms）
+        if tryFocusRememberedInput(for: pid, windowFrame: winFrame, activateApp: activateApp) {
+            AppLog.shared.info("AutoFocus", "remembered live AX input hit for \(bundleID)")
+            return true
+        }
+
+        // 首次或旧控件已销毁：24 层剪枝深搜（覆盖 Antigravity / 浏览器 / Codex 等深层 DOM）
+        let found = collectEditableElements(in: window, windowFrame: winFrame, maxNodes: 500, maxDepth: 24)
         if !found.isEmpty {
             let candidates = found.map { $0.candidate }
             if let bestIdx = Self.pickBestCandidateIndex(candidates, mouseLocation: mouseLoc) {
                 let target = found[bestIdx]
+                rememberElementIfValid(target.element)
                 if activateApp {
                     NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
                 }
@@ -364,12 +427,43 @@ final class AutoFocusManager {
         }
     }
 
+    /// 使用活 AXUIElement 记忆快速找回输入框：实时校验元素仍存活、可编辑且落在当前窗口可视范围内
+    private func tryFocusRememberedInput(for pid: pid_t, windowFrame: CGRect, activateApp: Bool) -> Bool {
+        guard let record = rememberedInputs[pid] else { return false }
+        let el = record.element
+        guard isEditableTextElement(el),
+              let liveFrame = frameOfElement(el),
+              liveFrame.width >= 30, liveFrame.height >= 16,
+              windowFrame.intersects(liveFrame) else {
+            rememberedInputs.removeValue(forKey: pid)
+            return false
+        }
+        if activateApp {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
+        }
+        let clickPt = CGPoint(x: liveFrame.midX, y: liveFrame.midY)
+        return activateElement(el, preferredClickPoint: clickPt)
+    }
+
     private func collectEditableElements(
         in root: AXUIElement,
         windowFrame: CGRect,
         maxNodes: Int,
         maxDepth: Int
     ) -> [(element: AXUIElement, candidate: InputCandidate)] {
+        // 明显不可能包含输入框的叶子/菜单角色，直接剪枝跳过，保证 24 层深搜依然毫秒级完成
+        let prunedRoles: Set<String> = [
+            kAXMenuBarRole as String,
+            kAXMenuRole as String,
+            kAXImageRole as String,
+            kAXStaticTextRole as String,
+            kAXCheckBoxRole as String,
+            kAXRadioButtonRole as String,
+            kAXSliderRole as String,
+            kAXProgressIndicatorRole as String,
+            kAXScrollBarRole as String
+        ]
+
         var results: [(AXUIElement, InputCandidate)] = []
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var head = 0
@@ -380,10 +474,12 @@ final class AutoFocusManager {
             head += 1
             visited += 1
 
+            let role = stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
+            if prunedRoles.contains(role) { continue }
+
             if isEditableTextElement(el), let frame = frameOfElement(el),
                frame.width >= 30, frame.height >= 16,
                (windowFrame.isEmpty || windowFrame.intersects(frame)) {
-                let role = stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
                 let subrole = stringAttribute(el, attribute: kAXSubroleAttribute as String) ?? ""
                 let desc = (stringAttribute(el, attribute: kAXDescriptionAttribute as String) ?? "").lowercased()
                 let placeholder = (stringAttribute(el, attribute: "AXPlaceholderValue") ?? "").lowercased()
