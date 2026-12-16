@@ -22,6 +22,7 @@ final class MicCapture {
     private var pcmAccumulator = Data()
     private var preRollBuffer = Data()
     private var loggedFirstFrame = false
+    private var startRequestedAt: Date?
     private var activeDeviceUID: String = ""
     private(set) var isRunning = false
 
@@ -135,6 +136,7 @@ final class MicCapture {
     }
 
     private func startLocked(preferredDeviceUID: String) {
+        self.startRequestedAt = Date()
         self.stopLocked()
 
         guard Self.authorizationStatus() == .authorized else {
@@ -187,7 +189,8 @@ final class MicCapture {
                 self.engine.prepare()
                 try self.engine.start()
                 self.isRunning = true
-                AppLog.shared.info("Mic", "started rate=\(Int(hwFormat.sampleRate)) ch=\(hwFormat.channelCount) prefUID=\(preferredDeviceUID.isEmpty ? "default" : preferredDeviceUID)")
+                let openMs = self.startRequestedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+                AppLog.shared.info("Mic", "started openMs=\(openMs)ms rate=\(Int(hwFormat.sampleRate)) ch=\(hwFormat.channelCount) prefUID=\(preferredDeviceUID.isEmpty ? "default" : preferredDeviceUID)")
             } catch {
                 inputNode.removeTap(onBus: 0)
                 AppLog.shared.error("Mic", "start failed: \(error.localizedDescription)")
@@ -254,7 +257,8 @@ final class MicCapture {
                     let a = v == Int16.min ? Int16.max : abs(v)
                     if a > peak { peak = a }
                 }
-                AppLog.shared.info("Mic", "first converted buffer frames=\(outBuffer.frameLength) peak=\(peak)")
+                let firstFrameMs = self.startRequestedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+                AppLog.shared.info("Mic", "first converted buffer totalMs=\(firstFrameMs)ms frames=\(outBuffer.frameLength) peak=\(peak)")
             }
 
             let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size

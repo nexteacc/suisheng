@@ -70,6 +70,13 @@ final class SessionCoordinator: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
 
+    // 单句延迟埋点（仅记录毫秒数，绝不记录语音文本）
+    private var perfSpeechStart: Date?
+    private var perfWsConnectedAt: Date?
+    private var perfWsConnectMs: Int = 0
+    private var perfPrewarmHit = false
+    private var perfFirstCharLogged = false
+
     /// 每 200ms 发一次音频包（16kHz * 2B * 0.2s = 6400 bytes，豆包 2.0 推荐包长）
     private let sendChunkBytes = 6400
 
@@ -87,7 +94,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.4 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.5 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
     }
 
@@ -98,6 +105,7 @@ final class SessionCoordinator: ObservableObject {
         }
         removeSystemObservers()
         endVoiceSession(refreshAfter: false)
+        doubao.shutdown()
         mic.stop()
         HotKeyManager.shared.unregister()
     }
@@ -105,6 +113,7 @@ final class SessionCoordinator: ObservableObject {
     func togglePause() {
         isPaused.toggle()
         if isPaused {
+            doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
             mic.stop()
             updateState(.paused)
@@ -131,6 +140,7 @@ final class SessionCoordinator: ObservableObject {
 
     func refreshListeningState() {
         if isSystemSleeping {
+            doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
             mic.stop()
             updateState(.sleeping)
@@ -151,6 +161,7 @@ final class SessionCoordinator: ObservableObject {
 
         // 核心规则：只有在「随声输入法」被选中时才开麦；切到任何其他输入法立即关麦（橙灯熄灭）
         guard inputSource.isSuiShengSelected() else {
+            doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
             mic.stop()
             updateState(.inactiveInputSource)
@@ -242,10 +253,12 @@ final class SessionCoordinator: ObservableObject {
                 AppLog.shared.info("Core", "input source settled -> SuiSheng (mic ON)")
                 self.vad.reset()
                 self.refreshListeningState()
+                self.prewarmIfReady(reason: "inputSource")
             } else {
                 let currentID = self.inputSource.currentInputSourceID() ?? "unknown"
                 AppLog.shared.info("Core", "input source settled -> \(currentID) (mic OFF)")
                 self.inputSource.rememberCurrentIfNotSuiSheng()
+                self.doubao.cancelPrewarm()
                 self.endVoiceSession(refreshAfter: false)
                 self.mic.stop()
                 if !self.isPaused && !self.isSystemSleeping {
@@ -259,6 +272,7 @@ final class SessionCoordinator: ObservableObject {
 
     private func handleSystemSleep() {
         isSystemSleeping = true
+        doubao.cancelPrewarm()
         endVoiceSession(refreshAfter: false)
         mic.stop()
         updateState(.sleeping)
@@ -306,16 +320,24 @@ final class SessionCoordinator: ObservableObject {
     }
 
     func controllerDidActivate(_ controller: SuiShengInputController) {
-        DispatchQueue.main.async {
+        let handle = {
             AppLog.shared.info("IMK", "controllerDidActivate waiting=\(self.waitingForActivation)")
+            let previous = self.activeController
             self.activeController = controller
+            // 跨窗口切换时若系统先发新窗口 activate 再发旧窗口 deactivate，立刻干净切断旧窗口识别流
+            if previous != nil && previous !== controller && (self.sessionActive || self.isFinishingSession) {
+                self.abortVoiceSessionImmediately(reason: "switchWindow")
+            }
             if self.waitingForActivation {
                 self.waitingForActivation = false
                 self.activationTimer?.cancel()
                 self.activationTimer = nil
                 self.beginDoubaoStream(engine: .imk)
+            } else {
+                self.prewarmIfReady(reason: "windowActivate")
             }
         }
+        if Thread.isMainThread { handle() } else { DispatchQueue.main.async { handle() } }
     }
 
     func controllerDidDeactivate(_ controller: SuiShengInputController) {
@@ -334,8 +356,9 @@ final class SessionCoordinator: ObservableObject {
     func userPressedReturn() {
         // 回车已把当前句定稿并发送：立即断开当前识别流并清空预录缓冲，
         // 避免豆包二遍定稿延迟 0.4s 到达把刚发出去的句子又重复写一遍；
-        // 保持在随声输入法与待命状态，用户可立刻继续说下一句。
+        // 同时顺手热备下一条连接，保持在随声输入法与待命状态，用户可立刻继续说下一句。
         abortVoiceSessionImmediately(reason: "return")
+        prewarmIfReady(reason: "afterReturn")
     }
 
     func userEditedText() {
@@ -377,9 +400,26 @@ final class SessionCoordinator: ObservableObject {
             }
         }
 
+        doubao.onConnected = { [weak self] prewarmHit, connectMs in
+            DispatchQueue.main.async {
+                guard let self, self.sessionActive else { return }
+                self.perfPrewarmHit = prewarmHit
+                self.perfWsConnectMs = connectMs
+                self.perfWsConnectedAt = Date()
+            }
+        }
+
         doubao.onTranscriptUpdate = { [weak self] newlyDefinite, partial in
             DispatchQueue.main.async {
                 guard let self, (self.sessionActive || self.isFinishingSession) else { return }
+                if !self.perfFirstCharLogged && (!newlyDefinite.isEmpty || !partial.isEmpty) {
+                    self.perfFirstCharLogged = true
+                    let now = Date()
+                    let totalMs = self.perfSpeechStart.map { Int(now.timeIntervalSince($0) * 1000) } ?? 0
+                    let serverMs = self.perfWsConnectedAt.map { Int(now.timeIntervalSince($0) * 1000) } ?? 0
+                    let eng = self.currentWriteEngine == .imk ? "IMK" : "DirectUnicode"
+                    AppLog.shared.info("Perf", "engine=\(eng) prewarm=\(self.perfPrewarmHit ? "hit" : "miss") wsConnect=\(self.perfWsConnectMs)ms serverFirstText=\(serverMs)ms totalToFirstChar=\(totalMs)ms")
+                }
                 switch self.currentWriteEngine {
                 case .imk:
                     guard let ctrl = self.activeController else { return }
@@ -578,12 +618,26 @@ final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func prewarmIfReady(reason: String) {
+        let run = {
+            guard !self.isPaused, !self.isSystemSleeping, !self.sessionActive, !self.isFinishingSession else { return }
+            guard self.inputSource.isSuiShengSelected(), self.config.hasCredentials else { return }
+            self.doubao.prewarm(using: self.config, reason: reason)
+        }
+        if Thread.isMainThread { run() } else { DispatchQueue.main.async { run() } }
+    }
+
     private func beginDoubaoStream(engine: WriteEngine) {
         guard !sessionActive else { return }
         currentWriteEngine = engine
         if engine == .directUnicode {
             DirectTextWriter.shared.resetSession()
         }
+        perfSpeechStart = Date()
+        perfWsConnectedAt = nil
+        perfWsConnectMs = 0
+        perfPrewarmHit = false
+        perfFirstCharLogged = false
         AppLog.shared.info("Session", "beginDoubaoStream engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
         finishFallbackTimer?.cancel()
         finishFallbackTimer = nil
