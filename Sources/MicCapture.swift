@@ -75,7 +75,7 @@ struct PCMByteRingBuffer {
     }
 }
 
-/// 麦克风采集器：AVAudioEngine 持续收音，转为 16 kHz / 单声道 / 16-bit PCM，带 O(1) 300ms 环形缓存
+/// 麦克风采集器：AVAudioEngine 持续收音，转为 16 kHz / 单声道 / 16-bit PCM，带 O(1) 500ms 环形缓存
 /// 支持快速启停（暂停时仅停流灭橙灯、不销毁硬件图，恢复开麦大幅提速）
 final class MicCapture {
     /// 20ms 帧回调（640 字节，16kHz 16-bit mono）
@@ -88,7 +88,7 @@ final class MicCapture {
     private var targetFormat: AVAudioFormat!
     private var pcmAccumulator = Data()
     private var accumulatorReadOffset: Int = 0
-    private var preRollRing = PCMByteRingBuffer(capacity: 9600) // 300ms @ 16kHz * 2B
+    private var preRollRing = PCMByteRingBuffer(capacity: 16000) // 500ms @ 16kHz * 2B（覆盖自动找框耗时，绝不吞首字）
     private var loggedFirstFrame = false
     private var startRequestedAt: Date?
     private var activeDeviceUID: String = ""
@@ -234,7 +234,7 @@ final class MicCapture {
         }
     }
 
-    /// 取出最近 300ms 缓存（开口触发时一次性补发，避免丢第一个字）
+    /// 取出最近 500ms 缓存（开口触发或自动找框后一次性补发，避免丢第一个字）
     func consumePreRoll() -> Data {
         audioQueue.sync {
             preRollRing.consumeAll()

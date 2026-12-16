@@ -101,7 +101,7 @@ final class SessionCoordinator: ObservableObject {
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.10 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.11 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
         prewarmIfReady(reason: "launch")
     }
@@ -427,9 +427,10 @@ final class SessionCoordinator: ObservableObject {
     }
 
     func userStartedManualTyping() {
-        // 手动打字（空格/字母/数字/标点）：仅中断当前语音流防文字穿插，
+        // 手动打字（空格/字母/数字/标点）：仅中断当前语音流防文字穿插，顺手预热下一条连接，
         // 绝不自动切走「随声」输入法，避免输入法乱跳。
         abortVoiceSessionImmediately(reason: "manualTyping")
+        prewarmIfReady(reason: "afterTyping")
     }
 
     // MARK: - 内部绑定
@@ -467,8 +468,8 @@ final class SessionCoordinator: ObservableObject {
         doubao.onPrewarmExpired = { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 guard let self else { return }
-                // 仅在用户 30 秒内有键鼠活动时自动续期 1 条空闲热备，闲置不浪费连接
-                guard self.isUserActiveWithin(seconds: 30.0) else { return }
+                // 仅在用户 45 秒内有键鼠活动时自动续期 1 条空闲热备，闲置不浪费连接
+                guard self.isUserActiveWithin(seconds: 45.0) else { return }
                 self.prewarmIfReady(reason: "refreshActive")
             }
         }
@@ -514,7 +515,7 @@ final class SessionCoordinator: ObservableObject {
                 self.isFinishingSession = false
                 self.setStreamingAudio(false)
                 self.refreshListeningState()
-                if self.isUserActiveWithin(seconds: 30.0) {
+                if self.isUserActiveWithin(seconds: 45.0) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
                         self?.prewarmIfReady(reason: "afterFinish")
                     }
@@ -644,12 +645,12 @@ final class SessionCoordinator: ObservableObject {
                 noCursorFlashCount += 1
                 return
             }
-            if isUserRecentlyOperatingHardware(within: 0.45) {
+            if isUserRecentlyOperatingHardware(within: 0.20) {
                 logThrottled("speech skipped (no cursor): recent mouse/key activity")
                 return
             }
             let now = Date()
-            guard now.timeIntervalSince(lastRebindAttemptTime) >= 1.2 else { return }
+            guard now.timeIntervalSince(lastRebindAttemptTime) >= 0.8 else { return }
             lastRebindAttemptTime = now
 
             let focused = AutoFocusManager.shared.focusBestInputInFrontmostWindow()
@@ -659,11 +660,10 @@ final class SessionCoordinator: ObservableObject {
                 return
             }
 
-            // 等待 110ms 让目标窗口完成聚焦：核验真落到输入框后再开始书写，避免往空白区空写
+            // 快速检查焦点落定（45ms 首检，若 Electron 切换稍慢再补检一次 +55ms，消除 1.5s 干等）
             waitingForActivation = true
-            let work = DispatchWorkItem { [weak self] in
+            let evaluateFocus: (Bool) -> Void = { [weak self] allowRetry in
                 guard let self, self.waitingForActivation else { return }
-                self.waitingForActivation = false
                 let focusCheck = AutoFocusManager.shared.verifyCurrentFocus()
                 let landedOnEditable: Bool
                 switch focusCheck {
@@ -675,20 +675,47 @@ final class SessionCoordinator: ObservableObject {
                     landedOnEditable = AutoFocusManager.shared.didClickKnownChatComposer
                 }
 
-                guard landedOnEditable else {
-                    AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
-                    self.noCursorFlashCount += 1
+                if landedOnEditable {
+                    self.waitingForActivation = false
+                    if self.activeController != nil {
+                        self.beginDoubaoStream(engine: .imk)
+                    } else {
+                        AppLog.shared.info("Session", "focus settled -> begin DirectUnicode stream in \(frontBundle)")
+                        self.beginDoubaoStream(engine: .directUnicode)
+                    }
                     return
                 }
-                if self.activeController != nil {
-                    self.beginDoubaoStream(engine: .imk)
+
+                if allowRetry {
+                    let retryWork = DispatchWorkItem { [weak self] in
+                        guard let self, self.waitingForActivation else { return }
+                        self.waitingForActivation = false
+                        let check2 = AutoFocusManager.shared.verifyCurrentFocus()
+                        let ok2: Bool
+                        switch check2 {
+                        case .editable: ok2 = true
+                        case .unavailable: ok2 = (self.activeController != nil || AutoFocusManager.shared.didClickKnownChatComposer)
+                        case .nonEditable, .securePassword: ok2 = AutoFocusManager.shared.didClickKnownChatComposer
+                        }
+                        if ok2 {
+                            self.beginDoubaoStream(engine: self.activeController != nil ? .imk : .directUnicode)
+                        } else {
+                            AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
+                            self.noCursorFlashCount += 1
+                        }
+                    }
+                    self.activationTimer = retryWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.055, execute: retryWork)
                 } else {
-                    AppLog.shared.info("Session", "focus settled -> begin DirectUnicode stream in \(frontBundle)")
-                    self.beginDoubaoStream(engine: .directUnicode)
+                    self.waitingForActivation = false
+                    AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
+                    self.noCursorFlashCount += 1
                 }
             }
+
+            let work = DispatchWorkItem { evaluateFocus(true) }
             activationTimer = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
             return
         }
 
