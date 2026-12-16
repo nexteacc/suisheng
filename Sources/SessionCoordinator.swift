@@ -619,7 +619,7 @@ final class SessionCoordinator: ObservableObject {
                     beginDoubaoStream(engine: .imk)
                     return
                 case .nonEditable(let role):
-                    AppLog.shared.info("Session", "IMK active in \(frontBundle) but AX focus is non-editable (\(role)) -> running AutoFocus")
+                    logThrottled("IMK active in \(frontBundle) but AX focus is non-editable (\(role)) -> running AutoFocus")
                     // 落入下方 B2 自动找回输入框
                 }
             } else {
