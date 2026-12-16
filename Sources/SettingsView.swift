@@ -2,8 +2,8 @@ import SwiftUI
 import ServiceManagement
 
 private extension Color {
-    /// 随声品牌森绿点缀色（#1F8A56）
-    static let suishengAccent = Color(red: 31.0 / 255.0, green: 138.0 / 255.0, blue: 86.0 / 255.0)
+    /// 苹果原生系统浅绿（Apple HIG macOS System Green：浅色 #28CD41 / 深色 #32D74B，自动适配深浅模式）
+    static let suishengAccent = Color(nsColor: .systemGreen)
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {
@@ -350,7 +350,7 @@ private struct AboutSettingsTab: View {
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("随声").font(.title3).fontWeight(.semibold)
-                    Text("v0.3.2")
+                    Text("v0.3.3")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

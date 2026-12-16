@@ -52,10 +52,10 @@ func appIcon(_ px: Int) -> NSBitmapImageRep {
         NSGradient(colors: [NSColor(white: 1.0, alpha: 1), NSColor(calibratedRed: 0.90, green: 0.95, blue: 0.92, alpha: 1)])!
             .draw(in: bg, angle: -90)
         NSColor(white: 0, alpha: 0.08).setStroke(); bg.lineWidth = max(1, s * 0.004); bg.stroke()
-        let green = NSColor(calibratedRed: 0.20, green: 0.66, blue: 0.42, alpha: 1)
+        let green = NSColor(srgbRed: 52.0 / 255.0, green: 199.0 / 255.0, blue: 89.0 / 255.0, alpha: 1) // Apple HIG #34C759
         let glyph = NSRect(x: rect.minX + rect.width * 0.20, y: rect.minY + rect.height * 0.27,
                            width: rect.width * 0.62, height: rect.height * 0.46)
-        drawGlyph(in: glyph, color: green, cursorColor: NSColor(calibratedRed: 0.12, green: 0.45, blue: 0.28, alpha: 1))
+        drawGlyph(in: glyph, color: green, cursorColor: NSColor(srgbRed: 40.0 / 255.0, green: 180.0 / 255.0, blue: 74.0 / 255.0, alpha: 1))
     }
 }
 

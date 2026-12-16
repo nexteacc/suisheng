@@ -102,7 +102,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     [0.65, 0.80, 0.55, 0.85, 0.40]
                 ]
                 baseHeights = wave[phase % wave.count]
-                color = NSColor(calibratedRed: 0.16, green: 0.72, blue: 0.38, alpha: 1.0)
+                color = .systemGreen
             case .paused:
                 baseHeights = [0.30, 0.55, 0.85, 0.55, 0.35]
                 color = NSColor.black.withAlphaComponent(0.45)
