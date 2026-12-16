@@ -90,7 +90,7 @@ final class DirectTextWriter {
         if op.backspaces > 0 {
             for _ in 0..<op.backspaces {
                 postKey(source: src, virtualKey: 51) // 51 = Delete / Backspace
-                usleep(1200)
+                usleep(600)
             }
         }
 
@@ -104,7 +104,7 @@ final class DirectTextWriter {
             if !batch.isEmpty && (batch.count + units.count > 16) {
                 postUnicodeBatch(source: src, units: &batch)
                 batch.removeAll(keepingCapacity: true)
-                usleep(1200)
+                usleep(600)
             }
             batch.append(contentsOf: units)
         }

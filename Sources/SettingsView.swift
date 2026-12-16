@@ -271,18 +271,22 @@ private struct SpeechSettingsTab: View {
 
 // MARK: - 快捷键
 
-/// 引用类型录制器：同时监听本地与全局 .keyDown + .flagsChanged，
-/// 完美支持单按 Fn、单按 F1~F19 以及 ⌘/⌥/⌃/⇧/Fn 任意组合键，并实时显示按住的修饰键。
+/// 底层 CGEventTap 快捷键录制器（带 NSEvent 兜底）：
+/// 站在 WindowServer 会话层截获物理按键，彻底绕开 InputMethodKit 后台窗口的焦点盲区。
+/// 完整支持：单按 Fn、单按左/右 ⌥、左/右 ⌘、左/右 ⌃、单按 F1~F19、以及任意双键/三键组合。
 private final class ShortcutRecorder: ObservableObject {
     @Published var isRecording = false
     @Published var liveHint: String = "请按下快捷键…"
     @Published var statusNote: String?
 
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
     private var localMonitor: Any?
     private var globalMonitor: Any?
+
     private var fnPhysicalHeld = false
-    private var fnPressedAlone = false
-    private var lastEventTime: TimeInterval = 0
+    private var pendingSingleModCode: UInt16?
+    private var lastEventTimestamp: UInt64 = 0
 
     func toggle() {
         if isRecording {
@@ -298,24 +302,41 @@ private final class ShortcutRecorder: ObservableObject {
         statusNote = nil
         liveHint = "请按下快捷键…"
         fnPhysicalHeld = false
-        fnPressedAlone = false
-        lastEventTime = 0
+        pendingSingleModCode = nil
+        lastEventTimestamp = 0
 
         // 录制期间暂时注销全局热键，防止按原快捷键误触发开关麦克风
         HotKeyManager.shared.unregister()
 
+        // 优先安装 CGEventTap（直接从 WindowServer 会话层捕键，100% 绕开输入法与窗口焦点盲区）
+        if installCGEventTap() {
+            AppLog.shared.info("HotKey", "recorder started (CGEventTap)")
+            return
+        }
+
+        // 未授辅助功能时退回 NSEvent 本地+全局监听
         let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             guard let self else { return event }
-            let handled = self.handle(event)
-            return handled ? nil : event
+            let swallow = self.handleNSEvent(event)
+            return swallow ? nil : event
         }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            _ = self?.handle(event)
+            _ = self?.handleNSEvent(event)
         }
+        AppLog.shared.info("HotKey", "recorder started (NSEvent fallback)")
     }
 
     func stop(reregister: Bool) {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let source = runLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+            runLoopSource = nil
+        }
         if let lm = localMonitor {
             NSEvent.removeMonitor(lm)
             localMonitor = nil
@@ -325,7 +346,7 @@ private final class ShortcutRecorder: ObservableObject {
             globalMonitor = nil
         }
         fnPhysicalHeld = false
-        fnPressedAlone = false
+        pendingSingleModCode = nil
         isRecording = false
         if reregister {
             HotKeyManager.shared.register(AppConfig.shared.toggleShortcut)
@@ -336,69 +357,150 @@ private final class ShortcutRecorder: ObservableObject {
         stop(reregister: false)
     }
 
-    private func handle(_ event: NSEvent) -> Bool {
-        // 本地与全局监听器若收到同一时间戳事件，去重
-        if event.timestamp == lastEventTime {
-            return event.type == .keyDown
-        }
-        lastEventTime = event.timestamp
+    // MARK: - CGEventTap 捕获（主力）
 
-        if event.type == .flagsChanged {
-            let isFnKey = (event.keyCode == UInt16(kVK_Function))
-            let hasFn = event.modifierFlags.contains(.function)
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+    private func installCGEventTap() -> Bool {
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
 
-            if isFnKey {
-                if hasFn {
-                    fnPhysicalHeld = true
-                    if mods.isEmpty {
-                        fnPressedAlone = true
-                        liveHint = "Fn（松开确认）"
-                    } else {
-                        fnPressedAlone = false
-                        liveHint = formatHeldModifiers(mods, includeFn: true)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo else { return Unmanaged.passUnretained(event) }
+                let recorder = Unmanaged<ShortcutRecorder>.fromOpaque(userInfo).takeUnretainedValue()
+
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if recorder.isRecording, let t = recorder.eventTap {
+                        CGEvent.tapEnable(tap: t, enable: true)
                     }
-                } else {
-                    fnPhysicalHeld = false
-                    if fnPressedAlone && mods.isEmpty {
-                        finishWith(.fnDefault)
-                        return true
-                    }
-                    fnPressedAlone = false
-                    liveHint = mods.isEmpty ? "请按下快捷键…" : formatHeldModifiers(mods, includeFn: false)
+                    return Unmanaged.passUnretained(event)
                 }
-            } else {
-                if !mods.isEmpty {
-                    fnPressedAlone = false
-                }
-                let text = formatHeldModifiers(mods, includeFn: fnPhysicalHeld)
-                liveHint = text.isEmpty ? "请按下快捷键…" : text
-            }
+
+                let swallow = recorder.handleCGEvent(type: type, event: event)
+                return swallow ? nil : Unmanaged.passUnretained(event)
+            },
+            userInfo: selfPtr
+        ) else {
             return false
         }
 
-        if event.type == .keyDown {
-            fnPressedAlone = false
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        eventTap = tap
+        runLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
+    }
 
-            // Esc 取消录制
-            if event.keyCode == 53 && mods.isEmpty && !fnPhysicalHeld {
-                statusNote = nil
-                stop(reregister: true)
-                return true
-            }
+    private func handleCGEvent(type: CGEventType, event: CGEvent) -> Bool {
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let cgFlags = event.flags
+        let cocoaMods = Self.cocoaModifiers(from: cgFlags)
 
-            if let shortcut = HotKeyShortcut.fromKeyDown(event: event, fnPhysicalHeld: fnPhysicalHeld) {
-                finishWith(shortcut)
-                return true
-            }
+        if type == .flagsChanged {
+            let hasFn = cgFlags.contains(.maskSecondaryFn)
+            handleFlagsChanged(keyCode: keyCode, cocoaMods: cocoaMods, hasFnFlag: hasFn)
+            // 永远放行 flagsChanged，避免系统修饰键状态卡住
+            return false
+        }
 
-            statusNote = "普通键需配合 ⌘ / ⌥ / ⌃ / Fn 组合，或单按 Fn / F1~F12"
-            NSSound.beep()
+        if type == .keyDown {
+            handleKeyDown(keyCode: keyCode, cocoaMods: cocoaMods)
+            // 录制期间吞掉 keyDown，防止 ⌘Q 退出或把字打到其他窗口
             return true
         }
 
         return false
+    }
+
+    private func handleNSEvent(_ event: NSEvent) -> Bool {
+        let ts = UInt64(event.timestamp * 1_000_000)
+        if ts == lastEventTimestamp {
+            return event.type == .keyDown
+        }
+        lastEventTimestamp = ts
+
+        let keyCode = event.keyCode
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if event.type == .flagsChanged {
+            handleFlagsChanged(keyCode: keyCode, cocoaMods: mods, hasFnFlag: event.modifierFlags.contains(.function))
+            return false
+        }
+        if event.type == .keyDown {
+            handleKeyDown(keyCode: keyCode, cocoaMods: mods)
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 统一按键状态机
+
+    private func handleFlagsChanged(keyCode: UInt16, cocoaMods: NSEvent.ModifierFlags, hasFnFlag: Bool) {
+        if keyCode == UInt16(kVK_Function) {
+            fnPhysicalHeld = hasFnFlag
+        }
+
+        if HotKeyShortcut.isSupportedSingleModifier(keyCode),
+           let targetFlag = HotKeyShortcut.modifierFlag(forSingleKeyCode: keyCode) {
+            let targetIsDown: Bool = (targetFlag == .function) ? hasFnFlag : cocoaMods.contains(targetFlag)
+            var otherMods = cocoaMods
+            if targetFlag != .function { otherMods.remove(targetFlag) }
+            let otherFn = (targetFlag != .function) && fnPhysicalHeld
+
+            if targetIsDown {
+                if otherMods.isEmpty && !otherFn {
+                    pendingSingleModCode = keyCode
+                    liveHint = "\(HotKeyShortcut.singleModifierName(keyCode))（松开确认，或组合其他键）"
+                } else {
+                    pendingSingleModCode = nil
+                    liveHint = formatHeldModifiers(cocoaMods, includeFn: fnPhysicalHeld)
+                }
+                return
+            } else {
+                // 松开键时：若之前只单独按了它且期间未按其他键 -> 保存为单键快捷键！
+                if pendingSingleModCode == keyCode && otherMods.isEmpty && !otherFn {
+                    pendingSingleModCode = nil
+                    finishWith(.singleModifier(keyCode))
+                    return
+                }
+            }
+        }
+
+        // 其他修饰键变化（如按住 Shift 或松开多键组合）
+        if !cocoaMods.isEmpty || fnPhysicalHeld {
+            pendingSingleModCode = nil
+            liveHint = formatHeldModifiers(cocoaMods, includeFn: fnPhysicalHeld)
+        } else {
+            pendingSingleModCode = nil
+            liveHint = "请按下快捷键…"
+        }
+    }
+
+    private func handleKeyDown(keyCode: UInt16, cocoaMods: NSEvent.ModifierFlags) {
+        pendingSingleModCode = nil
+
+        // Esc 取消录制
+        if keyCode == 53 && cocoaMods.isEmpty && !fnPhysicalHeld {
+            statusNote = nil
+            stop(reregister: true)
+            return
+        }
+
+        if let shortcut = HotKeyShortcut.fromKeyDown(keyCode: keyCode, cocoaMods: cocoaMods, fnPhysicalHeld: fnPhysicalHeld) {
+            finishWith(shortcut)
+            return
+        }
+
+        statusNote = "普通键需配合 ⌘ / ⌥ / ⌃ / ⇧ / Fn 组合，或单按 Fn / ⌥ / F1~F12"
+        NSSound.beep()
     }
 
     private func finishWith(_ shortcut: HotKeyShortcut) {
@@ -406,10 +508,19 @@ private final class ShortcutRecorder: ObservableObject {
         AppConfig.shared.toggleShortcut = shortcut
         if HotKeyManager.shared.lastRegisterSucceeded {
             statusNote = nil
-            AppLog.shared.info("HotKey", "user recorded shortcut: \(shortcut.displayString)")
+            AppLog.shared.info("HotKey", "user recorded shortcut: \(shortcut.displayString) (kind=\(shortcut.kind.rawValue) code=\(shortcut.keyCode))")
         } else {
             statusNote = "「\(shortcut.displayString)」可能被系统占用，建议换一个组合"
         }
+    }
+
+    private static func cocoaModifiers(from flags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var mods: NSEvent.ModifierFlags = []
+        if flags.contains(.maskCommand)   { mods.insert(.command) }
+        if flags.contains(.maskAlternate) { mods.insert(.option) }
+        if flags.contains(.maskControl)   { mods.insert(.control) }
+        if flags.contains(.maskShift)     { mods.insert(.shift) }
+        return mods
     }
 
     private func formatHeldModifiers(_ mods: NSEvent.ModifierFlags, includeFn: Bool) -> String {
@@ -421,7 +532,7 @@ private final class ShortcutRecorder: ObservableObject {
         if mods.contains(.shift)   { sym += "⇧" }
         if mods.contains(.command) { sym += "⌘" }
         if !sym.isEmpty { parts.append(sym) }
-        return parts.isEmpty ? "" : "\(parts.joined(separator: " ")) …"
+        return parts.isEmpty ? "请按下快捷键…" : "\(parts.joined(separator: " ")) …"
     }
 }
 
@@ -433,7 +544,7 @@ private struct ShortcutsSettingsTab: View {
         SettingsCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
-                    Text("开关麦克风（暂停 / 恢复）")
+                    Text("开关麦克风")
                     Spacer()
 
                     Button {
@@ -466,6 +577,10 @@ private struct ShortcutsSettingsTab: View {
                         .controlSize(.small)
                     }
                 }
+
+                Text("支持单按 Fn / 左·右 ⌥ / F1~F12，或任意双键组合（Esc 取消）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 if let note = recorder.statusNote {
                     Text(note)
@@ -545,7 +660,7 @@ private struct AboutSettingsTab: View {
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("随声").font(.title3).fontWeight(.semibold)
-                    Text("v0.3.7")
+                    Text("v0.3.9")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

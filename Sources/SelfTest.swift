@@ -28,6 +28,7 @@ enum SelfTestRunner {
         testCoordinatorStateMachineNoRecursion()
         testDirectDiffEngineStreamingAndCorrections()
         testHotKeyShortcutFormatting()
+        testPCMRingBufferWraparound()
 
         if failures.isEmpty {
             print("== 全部通过 ==")
@@ -316,12 +317,31 @@ enum SelfTestRunner {
 
     private static func testHotKeyShortcutFormatting() {
         expect(HotKeyShortcut.defaultShortcut.displayString == "Fn", "默认快捷键为 Fn")
-        expect(HotKeyShortcut.defaultShortcut.isFnOnly, "默认快捷键为单按 Fn 模式")
+        expect(HotKeyShortcut.defaultShortcut.kind == .singleModifier, "默认快捷键为单按修饰键模式")
+        expect(HotKeyShortcut.singleModifier(58).displayString == "左 ⌥", "支持单按左 Option")
+        expect(HotKeyShortcut.singleModifier(61).displayString == "右 ⌥", "支持单按右 Option")
         expect(HotKeyShortcut.isFunctionKey(122), "F1 识别为功能键")
         expect(!HotKeyShortcut.isFunctionKey(49), "Space 不是功能键")
-        let optSpace = HotKeyShortcut(isFnOnly: false, keyCode: 49, carbonModifiers: 2048, usesFnModifier: false)
-        expect(optSpace.displayString == "⌥ Space", "自定义组合快捷键格式化正确")
-        let fnSpace = HotKeyShortcut(isFnOnly: false, keyCode: 49, carbonModifiers: 0, usesFnModifier: true)
-        expect(fnSpace.displayString == "Fn Space", "Fn 组合快捷键格式化正确")
+        let optSpace = HotKeyShortcut.fromKeyDown(keyCode: 49, cocoaMods: [.option], fnPhysicalHeld: false)
+        expect(optSpace?.displayString == "⌥ Space", "自定义 ⌥ Space 组合快捷键格式化正确")
+        let shiftSpace = HotKeyShortcut.fromKeyDown(keyCode: 49, cocoaMods: [.shift], fnPhysicalHeld: false)
+        expect(shiftSpace?.displayString == "⇧ Space", "自定义 ⇧ Space 组合快捷键支持正确")
+        let fnSpace = HotKeyShortcut.fromKeyDown(keyCode: 49, cocoaMods: [], fnPhysicalHeld: true)
+        expect(fnSpace?.displayString == "Fn Space", "Fn 组合快捷键格式化正确")
+        let bareLetter = HotKeyShortcut.fromKeyDown(keyCode: 0, cocoaMods: [], fnPhysicalHeld: false)
+        expect(bareLetter == nil, "裸普通字母键被安全拒绝")
+    }
+
+    private static func testPCMRingBufferWraparound() {
+        var ring = PCMByteRingBuffer(capacity: 8)
+        ring.append(Data([1, 2, 3, 4, 5]))
+        expect(ring.count == 5, "RingBuffer 未满计数正确")
+        ring.append(Data([6, 7, 8, 9, 10]))
+        expect(ring.count == 8, "RingBuffer 溢出后截断容量正确")
+        let out = ring.consumeAll()
+        expect(Array(out) == [3, 4, 5, 6, 7, 8, 9, 10], "RingBuffer 环形回绕顺序准确")
+        expect(ring.count == 0, "RingBuffer consumeAll 后清空")
+        ring.append(Data([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]))
+        expect(Array(ring.consumeAll()) == [12, 13, 14, 15, 16, 17, 18, 19], "RingBuffer 单次超容量写入保留尾部")
     }
 }

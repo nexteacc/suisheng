@@ -69,6 +69,7 @@ final class SessionCoordinator: ObservableObject {
     private var inputSourceDebounceTimer: DispatchWorkItem?
     private var globalKeyMonitor: Any?
     private var audioSendBuffer = Data()
+    private var streamedAudioBytes: Int = 0
     private var cancellables = Set<AnyCancellable>()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
@@ -81,8 +82,10 @@ final class SessionCoordinator: ObservableObject {
     private var perfFirstCharLogged = false
     private var perfAppBundleID: String = "unknown"
 
-    /// 每 200ms 发一次音频包（16kHz * 2B * 0.2s = 6400 bytes，豆包 2.0 推荐包长）
-    private let sendChunkBytes = 6400
+    /// 开口前 600ms 用 60ms 小包（1920B）急送首字，之后无缝切回 200ms 标准包（6400B）兼顾精度与稳定
+    private let fastStartChunkBytes = 1920
+    private let fastStartThresholdBytes = 19200
+    private let steadyChunkBytes = 6400
 
     private init() {
         bindCallbacks()
@@ -92,14 +95,15 @@ final class SessionCoordinator: ObservableObject {
     func start() {
         config.ensureEnvFileExists()
         HotKeyManager.shared.onTogglePause = { [weak self] in
-            self?.togglePause()
+            self?.handleToggleHotKey()
         }
         HotKeyManager.shared.registerDefaultHotKey()
         observeSystemAndInputSource()
         installGlobalKeyMonitor()
 
-        AppLog.shared.info("Core", "start v0.3.7 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
+        AppLog.shared.info("Core", "start v0.3.9 micAuth=\(MicCapture.authorizationStatus().rawValue) imeEnabled=\(inputSource.isSuiShengEnabled()) imeSelected=\(inputSource.isSuiShengSelected()) axGranted=\(AutoFocusManager.shared.isAccessibilityGranted()) hasKey=\(config.hasCredentials)")
         refreshListeningState()
+        prewarmIfReady(reason: "launch")
     }
 
     func stop() {
@@ -110,8 +114,20 @@ final class SessionCoordinator: ObservableObject {
         removeSystemObservers()
         endVoiceSession(refreshAfter: false)
         doubao.shutdown()
-        mic.stop()
+        mic.stop(resetGraph: true)
         HotKeyManager.shared.unregister()
+    }
+
+    /// 全局快捷键响应：
+    /// - 若当前不在「随声」输入法（如在拼音/英文里），一键切回「随声」并立刻开麦+预热
+    /// - 若已在「随声」中，则在「暂停关麦 / 恢复开麦」之间切换
+    func handleToggleHotKey() {
+        if !inputSource.isSuiShengSelected() {
+            AppLog.shared.info("Core", "hotkey pressed while inactive -> switching to SuiSheng & opening mic")
+            activateSuiShengInputSource()
+            return
+        }
+        togglePause()
     }
 
     func togglePause() {
@@ -119,17 +135,20 @@ final class SessionCoordinator: ObservableObject {
         if isPaused {
             doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
-            mic.stop()
+            mic.stop(resetGraph: false)
             updateState(.paused)
         } else {
             refreshListeningState()
+            // 按快捷键恢复开麦瞬间与 CoreAudio 并行热备下一条 WebSocket，避免首句冷握手
+            prewarmIfReady(reason: "resumeHotKey")
         }
     }
 
-    /// 菜单栏一键切到随声输入法并开始聆听
+    /// 菜单栏或快捷键一键切到随声输入法并开始聆听
     func activateSuiShengInputSource() {
         isPaused = false
         _ = inputSource.switchToSuiSheng()
+        prewarmIfReady(reason: "hotkeyActivate", ignoreSelectedCheck: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             self.refreshListeningState()
         }
@@ -146,7 +165,7 @@ final class SessionCoordinator: ObservableObject {
         if isSystemSleeping {
             doubao.cancelPrewarm()
             endVoiceSession(refreshAfter: false)
-            mic.stop()
+            mic.stop(resetGraph: true)
             updateState(.sleeping)
             return
         }
@@ -278,7 +297,7 @@ final class SessionCoordinator: ObservableObject {
         isSystemSleeping = true
         doubao.cancelPrewarm()
         endVoiceSession(refreshAfter: false)
-        mic.stop()
+        mic.stop(resetGraph: true)
         updateState(.sleeping)
     }
 
@@ -287,6 +306,7 @@ final class SessionCoordinator: ObservableObject {
         // 唤醒后稍微延迟 0.3s 等音频硬件就绪再恢复
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.refreshListeningState()
+            self?.prewarmIfReady(reason: "wake")
         }
     }
 
@@ -396,8 +416,9 @@ final class SessionCoordinator: ObservableObject {
     }
 
     func userEditedText() {
-        // 退格/删除/方向键等编辑操作：中断当前流防回写冲突，不切走输入法
+        // 退格/删除/方向键等编辑操作：中断当前流防回写冲突，顺手预热下一条连接，不切走输入法
         abortVoiceSessionImmediately(reason: "editKey")
+        prewarmIfReady(reason: "afterEdit")
     }
 
     func userCanceledUtterance() {
@@ -443,6 +464,15 @@ final class SessionCoordinator: ObservableObject {
             }
         }
 
+        doubao.onPrewarmExpired = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard let self else { return }
+                // 仅在用户 30 秒内有键鼠活动时自动续期 1 条空闲热备，闲置不浪费连接
+                guard self.isUserActiveWithin(seconds: 30.0) else { return }
+                self.prewarmIfReady(reason: "refreshActive")
+            }
+        }
+
         doubao.onTranscriptUpdate = { [weak self] newlyDefinite, partial in
             DispatchQueue.main.async {
                 guard let self, (self.sessionActive || self.isFinishingSession) else { return }
@@ -484,6 +514,11 @@ final class SessionCoordinator: ObservableObject {
                 self.isFinishingSession = false
                 self.setStreamingAudio(false)
                 self.refreshListeningState()
+                if self.isUserActiveWithin(seconds: 30.0) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                        self?.prewarmIfReady(reason: "afterFinish")
+                    }
+                }
             }
         }
 
@@ -523,8 +558,10 @@ final class SessionCoordinator: ObservableObject {
         currentlyStreaming = isStreamingAudio
         if currentlyStreaming {
             audioSendBuffer.append(frame)
-            if audioSendBuffer.count >= sendChunkBytes {
+            let targetBytes = (streamedAudioBytes < fastStartThresholdBytes) ? fastStartChunkBytes : steadyChunkBytes
+            if audioSendBuffer.count >= targetBytes {
                 chunkToSend = audioSendBuffer
+                streamedAudioBytes += audioSendBuffer.count
                 audioSendBuffer.removeAll(keepingCapacity: true)
             }
         }
@@ -655,10 +692,10 @@ final class SessionCoordinator: ObservableObject {
         }
     }
 
-    private func prewarmIfReady(reason: String) {
+    private func prewarmIfReady(reason: String, ignoreSelectedCheck: Bool = false) {
         let run = {
             guard !self.isPaused, !self.isSystemSleeping, !self.sessionActive, !self.isFinishingSession else { return }
-            guard self.inputSource.isSuiShengSelected(), self.config.hasCredentials else { return }
+            guard (ignoreSelectedCheck || self.inputSource.isSuiShengSelected()), self.config.hasCredentials else { return }
             self.doubao.prewarm(using: self.config, reason: reason)
         }
         if Thread.isMainThread { run() } else { DispatchQueue.main.async { run() } }
@@ -772,6 +809,7 @@ final class SessionCoordinator: ObservableObject {
         isStreamingAudio = streaming
         if clearBuffer {
             audioSendBuffer.removeAll(keepingCapacity: true)
+            streamedAudioBytes = 0
         }
         audioLock.unlock()
     }
@@ -802,6 +840,14 @@ final class SessionCoordinator: ObservableObject {
             return 999.0
         }
         return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    }
+
+    /// 判断用户是否在最近指定秒数内有真实键鼠活动（用于决定是否自动续期热备连接）
+    private func isUserActiveWithin(seconds: Double) -> Bool {
+        let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
+        let mouseDownIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        return min(keyIdle, min(mouseMoveIdle, mouseDownIdle)) < seconds
     }
 
     private func isUserRecentlyOperatingHardware(within seconds: Double) -> Bool {
