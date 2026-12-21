@@ -23,6 +23,16 @@ enum SelfTestRunner {
         testProtocolDecodeServerResponsePlainAndGzip()
         testProtocolDecodeErrorPacket()
         testUtteranceTracker()
+        testSilentUtterance()
+        testWarmupTiming()
+        var startup = StartupAudio()
+        let small = Data(repeating: 1, count: 1920)
+        for _ in 0..<40 { startup.append(small) }
+        expect(startup.chunks.count == 40 && startup.droppedBytes == 0, "慢握手保留超过 30 个小包")
+        let large = Data(repeating: 2, count: 6400)
+        for _ in 0..<19 { startup.append(large) }
+        expect(startup.byteCount == 192000 && startup.droppedBytes == 6400, "混合包按六秒音频封顶")
+        expect(startup.chunks.first == small && startup.chunks.last == large, "缓存顺序与重放顺序一致")
         testVADSilenceAndSpeech()
         testAutoFocusCandidateRanking()
         testCoordinatorStateMachineNoRecursion()
@@ -187,6 +197,37 @@ enum SelfTestRunner {
             .init(text: "预计周五到。", definite: true, startTime: 1200, endTime: 2100)
         ]))
         expect(d3.newlyDefinite == ["预计周五到。"] && d3.partial == "", "Tracker 阶段 3：次句定稿且首句不重复")
+    }
+
+    private static func testWarmupTiming() {
+        var timing = WarmupTiming()
+        expect(timing.leadMs == 1500, "未测速时提前 1.5 秒预热")
+        for ms in [572, 1062, 1757, 1014, 781] { timing.record(milliseconds: ms) }
+        expect(timing.leadMs == 1312, "使用实际握手耗时 P80 加余量")
+        for _ in 0..<8 { timing.record(milliseconds: 4200) }
+        expect(timing.leadMs == 3000, "慢网络预热提前量上限")
+        for _ in 0..<8 { timing.record(milliseconds: 400) }
+        expect(timing.leadMs == 1000, "网络恢复后淘汰旧样本")
+    }
+
+    private static func testSilentUtterance() {
+        let tracker = UtteranceTracker()
+        let packets = [
+            #"{"result":{"utterances":[{"text":"第一句","definite":true},{"definite":true,"start_time":1200,"end_time":2300}]}}"#,
+            #"{"result":{"utterances":[{"text":"第一句","definite":true},{"text":null},{"text":"第二","definite":false}]}}"#,
+            #"{"result":{"utterances":[{"text":"第一句","definite":true},{"text":"第二句","definite":true}]}}"#
+        ]
+        do {
+            let diffs = try packets.map { json in
+                let payload = try JSONDecoder().decode(DoubaoProtocol.ServerPayload.self, from: Data(json.utf8))
+                return tracker.apply(payload.result!)
+            }
+            expect(diffs[0].newlyDefinite == ["第一句"], "缺少文字的静音片段不打断定稿")
+            expect(diffs[1].newlyDefinite.isEmpty && diffs[1].partial == "第二", "静音后恢复预览")
+            expect(diffs[2].newlyDefinite == ["第二句"], "静音占位消失后不漏字、不重复")
+        } catch {
+            expect(false, "静音片段解码失败")
+        }
     }
 
     private static func testVADSilenceAndSpeech() {

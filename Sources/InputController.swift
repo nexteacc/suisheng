@@ -8,25 +8,15 @@ final class SuiShengInputController: IMKInputController {
     private weak var currentClient: (AnyObject & IMKTextInput)?
     private var currentMarkedText: String = ""
 
-    override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
-        super.init(server: server, delegate: delegate, client: inputClient)
-        let bundle = (self.client()?.bundleIdentifier() ?? "nil")
-        AppLog.shared.info("IMK", "controller init clientBundle=\(bundle)")
-    }
-
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         let resolvedClient: (AnyObject & IMKTextInput)? = (sender as? (AnyObject & IMKTextInput)) ?? self.client()
-        let bundle = resolvedClient?.bundleIdentifier() ?? "nil"
-        AppLog.shared.info("IMK", "activateServer raw sender=\(sender != nil) resolved=\(resolvedClient != nil) bundle=\(bundle)")
         currentClient = resolvedClient
         currentMarkedText = ""
         SessionCoordinator.shared.controllerDidActivate(self)
     }
 
     override func deactivateServer(_ sender: Any!) {
-        let bundle = activeClient()?.bundleIdentifier() ?? "nil"
-        AppLog.shared.info("IMK", "deactivateServer bundle=\(bundle)")
         commitMarkedTextIfNeeded()
         SessionCoordinator.shared.controllerDidDeactivate(self)
         currentClient = nil

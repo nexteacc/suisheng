@@ -17,14 +17,18 @@ fi
 echo "==> 编译 ($ARCH)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -swift-version 5 -O -whole-module-optimization \
+xcrun clang -fobjc-arc -fobjc-exceptions -target "$ARCH-apple-macos13.0" \
+  -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+  -c Sources/AudioTap.m -o build/AudioTap.o
+
+swiftc -import-objc-header Sources/AudioTap.h -swift-version 5 -O -whole-module-optimization \
   -module-cache-path "$MODCACHE" \
   -target "$ARCH-apple-macos13.0" \
   -module-name SuiSheng \
   -framework Cocoa -framework InputMethodKit -framework Carbon \
   -framework AVFoundation -framework CoreAudio -framework AudioToolbox -framework Accelerate \
   -framework SwiftUI -framework ServiceManagement -lz \
-  Sources/*.swift \
+  Sources/*.swift build/AudioTap.o \
   -o "$APP/Contents/MacOS/SuiSheng"
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"

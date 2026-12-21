@@ -1,5 +1,38 @@
 import Foundation
 
+/// 最近八次完整握手取 P80，给主线程和网络波动预留 250ms。
+struct WarmupTiming {
+    private var samples: [Int] = []
+
+    mutating func record(milliseconds: Int) {
+        guard milliseconds > 0 else { return }
+        if samples.count == 8 { samples.removeFirst() }
+        samples.append(milliseconds)
+    }
+
+    var leadMs: Int {
+        guard !samples.isEmpty else { return 1500 }
+        let index = (samples.count * 4 - 1) / 5
+        return min(3000, max(1000, samples.sorted()[index] + 250))
+    }
+}
+
+/// Keep up to six seconds of 16 kHz, mono Int16 audio, independent of packet size.
+struct StartupAudio {
+    private(set) var chunks: [Data] = []
+    private(set) var byteCount = 0
+    private(set) var droppedBytes = 0
+
+    mutating func append(_ data: Data) {
+        let accepted = min(data.count, 6 * 32000 - byteCount)
+        if accepted > 0 {
+            chunks.append(data.prefix(accepted))
+            byteCount += accepted
+        }
+        droppedBytes += data.count - accepted
+    }
+}
+
 /// 豆包流式语音识别 WebSocket 客户端（支持 URLSession 连接复用与短时热备预连）
 final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     /// 建连成功回调：参数为 (是否命中热备连接, 建连耗时 ms)
@@ -15,12 +48,18 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     private var webSocketTask: URLSessionWebSocketTask?
     private var warmTask: URLSessionWebSocketTask?
     private var warmTaskReady = false
-    private var warmStartedAt: Date?
+    var onHandshake: ((Int) -> Void)?
+    private var warmStartedAt: DispatchTime?
+    private var handshakeStart: DispatchTime?
+    private var firstAudioQueued = false
+    private var connectionMode = "cold"
     private var warmExpireWork: DispatchWorkItem?
     private var lastPrewarmAt: Date = .distantPast
 
     private let tracker = UtteranceTracker()
     private let queue = DispatchQueue(label: "com.sheng.suisheng.doubao", qos: .userInitiated)
+    // Read only on the socket queue, before dispatching callbacks to main.
+    private(set) var streamID = 0
     private var isConnected = false
     private var isClosing = false
     private var connectStartedAt: Date = Date()
@@ -32,8 +71,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     private var activeAPIKey: String = ""
     private var activeEnablePunc = true
     private var activeEnableDDC = true
-    private var pendingAudioChunks: [Data] = []
-    private var replayAudioChunks: [Data] = []
+    private var startupAudio = StartupAudio()
 
     /// 热备连接最长存活时间（秒）：超时自动静默关闭，不占资源
     private let prewarmTTL: TimeInterval = 8.0
@@ -43,21 +81,18 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     /// 预热下一条 WebSocket（仅握手建连，不发业务包、不发音频，8 秒不用自动安静关闭）
-    func prewarm(using config: AppConfig = .shared, reason: String = "") {
+    func prewarm(using config: AppConfig = .shared, reason: String = "", allowActive: Bool = false) {
         let hasCreds = config.hasCredentials
         let endpoint = config.effectiveEndpoint
         let apiKey = config.effectiveAPIKey
         let resourceID = config.effectiveResourceID
         queue.async { [weak self] in
             guard let self else { return }
-            guard hasCreds, self.webSocketTask == nil else { return }
+            guard hasCreds, allowActive || self.webSocketTask == nil else { return }
             guard let url = URL(string: endpoint) else { return }
 
-            // 已有热备连接时只刷新存活计时，不重复建连
-            if self.warmTask != nil {
-                self.scheduleWarmExpiryLocked()
-                return
-            }
+            // Keep the original expiry even when the user switches windows.
+            guard self.warmTask == nil else { return }
 
             let now = Date()
             guard now.timeIntervalSince(self.lastPrewarmAt) >= 1.2 else { return }
@@ -68,7 +103,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
             let task = session.webSocketTask(with: request)
             self.warmTask = task
             self.warmTaskReady = false
-            self.warmStartedAt = now
+            self.warmStartedAt = .now()
             self.scheduleWarmExpiryLocked()
             AppLog.shared.info("Doubao", "prewarm start reason=\(reason)")
             task.resume()
@@ -81,7 +116,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    func connect(using config: AppConfig = .shared) {
+    func connect(using config: AppConfig = .shared, streamID: Int = 0) {
         let hasCreds = config.hasCredentials
         let endpoint = config.effectiveEndpoint
         let apiKey = config.effectiveAPIKey
@@ -91,6 +126,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             self.disconnectActiveLocked()
+            self.streamID = streamID
 
             guard hasCreds else {
                 self.onError?("尚未配置豆包 API Key")
@@ -113,8 +149,6 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
             self.activeAPIKey = apiKey
             self.activeEnablePunc = autoPolish
             self.activeEnableDDC = autoPolish
-            self.pendingAudioChunks.removeAll()
-            self.replayAudioChunks.removeAll()
 
             // 优先接管热备连接（已完成握手 -> 0ms 建连；正在握手 -> 复用剩余耗时）
             if let existingWarm = self.warmTask {
@@ -123,6 +157,8 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
                 self.warmExpireWork = nil
                 self.warmTask = nil
                 self.warmTaskReady = false
+                self.handshakeStart = alreadyReady ? nil : self.warmStartedAt
+                self.connectionMode = alreadyReady ? "ready" : "inflight"
                 self.warmStartedAt = nil
                 self.webSocketTask = existingWarm
                 self.activeUsedPrewarm = true
@@ -145,17 +181,16 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         guard !pcmData.isEmpty else { return }
         queue.async { [weak self] in
             guard let self, !self.isClosing else { return }
-            // 在收到服务端首个响应前保留少量初始音频，万一热备连接刚失效可无缝重放不丢字
-            if self.activeUsedPrewarm && !self.hasReceivedServerPacket && self.replayAudioChunks.count < 25 {
-                self.replayAudioChunks.append(pcmData)
-            }
-            if !self.isConnected {
-                // 建连期间先缓存，最多留 3 秒（~96KB）
-                if self.pendingAudioChunks.count < 30 {
-                    self.pendingAudioChunks.append(pcmData)
+            // A promoted socket may fail after flushing but before its first reply.
+            // Keep the same ordered chunks for that one allowed retry.
+            if !self.isConnected || (self.activeUsedPrewarm && !self.hasReceivedServerPacket) {
+                let wasFull = self.startupAudio.droppedBytes > 0
+                self.startupAudio.append(pcmData)
+                if !wasFull && self.startupAudio.droppedBytes > 0 {
+                    AppLog.shared.warn("Doubao", "id=\(self.streamID) startup audio capacity reached connected=\(self.isConnected)")
                 }
-                return
             }
+            guard self.isConnected else { return }
             self.sendAudioPacketLocked(pcmData, isLast: false)
         }
     }
@@ -247,13 +282,14 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
             // 1. 热备连接握手完成，静静待命等待开口接管
             if self.warmTask === webSocketTask {
                 self.warmTaskReady = true
-                let ms = self.warmStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+                let ms = self.recordHandshake(since: self.warmStartedAt)
                 AppLog.shared.info("Doubao", "prewarm ready in \(ms)ms")
                 return
             }
 
             // 2. 当前活跃会话连接握手完成
             guard self.webSocketTask === webSocketTask, !self.isClosing else { return }
+            _ = self.recordHandshake(since: self.handshakeStart)
             self.sendFullClientRequestAndStartLocked(webSocketTask)
         }
     }
@@ -332,11 +368,20 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         return request
     }
 
+    private func recordHandshake(since start: DispatchTime?) -> Int {
+        guard let start else { return 0 }
+        let ms = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+        onHandshake?(ms)
+        return ms
+    }
+
     private func startFreshWebSocketTaskLocked(url: URL, apiKey: String, resourceID: String) {
         let session = ensureURLSessionLocked()
         let request = makeWebSocketRequest(url: url, apiKey: apiKey, resourceID: resourceID)
         let task = session.webSocketTask(with: request)
         self.webSocketTask = task
+        handshakeStart = .now()
+        connectionMode = hasRetriedAfterPrewarm ? "retry" : "cold"
         AppLog.shared.info("Doubao", "connecting endpoint=\(url.absoluteString) resource=\(resourceID)")
         task.resume()
     }
@@ -359,14 +404,15 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
                     self.disconnectActiveLocked()
                 }
             }
+            self.firstAudioQueued = false
             self.isConnected = true
             let connectMs = Int(Date().timeIntervalSince(self.connectStartedAt) * 1000)
-            AppLog.shared.info("Doubao", "connected in \(connectMs)ms prewarm=\(self.activeUsedPrewarm ? "hit" : "miss") flushing=\(self.pendingAudioChunks.count)")
+            AppLog.shared.info("Doubao", "connected in \(connectMs)ms prewarm=\(self.activeUsedPrewarm ? "hit" : "miss") flushing=\(self.startupAudio.chunks.count) id=\(streamID) mode=\(connectionMode)")
             self.onConnected?(self.activeUsedPrewarm, connectMs)
-            for chunk in self.pendingAudioChunks {
+            for chunk in self.startupAudio.chunks {
                 self.sendAudioPacketLocked(chunk, isLast: false)
             }
-            self.pendingAudioChunks.removeAll()
+            if !activeUsedPrewarm { startupAudio = StartupAudio() }
             self.receiveLoopLocked()
         } catch {
             self.onError?("构建配置包失败：\(error.localizedDescription)")
@@ -385,9 +431,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
         isConnected = false
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
-        pendingAudioChunks = replayAudioChunks
-        replayAudioChunks.removeAll()
-        AppLog.shared.warn("Doubao", "prewarm socket stale (\(reason)) -> seamless reconnect replaying \(pendingAudioChunks.count) chunks")
+        AppLog.shared.warn("Doubao", "prewarm socket stale (\(reason)) -> seamless reconnect replaying \(startupAudio.chunks.count) chunks")
         startFreshWebSocketTaskLocked(url: url, apiKey: activeAPIKey, resourceID: activeResourceID)
         return true
     }
@@ -418,6 +462,10 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
 
     private func sendAudioPacketLocked(_ pcm: Data, isLast: Bool) {
         guard let task = webSocketTask else { return }
+        if !firstAudioQueued && !pcm.isEmpty {
+            firstAudioQueued = true
+            AppLog.shared.info("Perf", "id=\(streamID) firstAudioQueued bytes=\(pcm.count)")
+        }
         let packet = DoubaoProtocol.encodeAudioPacket(pcm, isLast: isLast)
         task.send(.data(packet)) { [weak self] error in
             guard let self, let error else { return }
@@ -469,8 +517,11 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func handleServerDataLocked(_ data: Data) {
-        hasReceivedServerPacket = true
-        replayAudioChunks.removeAll()
+        if !hasReceivedServerPacket {
+            AppLog.shared.info("Perf", "id=\(streamID) firstResponse")
+            hasReceivedServerPacket = true
+            startupAudio = StartupAudio()
+        }
         do {
             let decoded = try DoubaoProtocol.decodeServerPacket(data)
             switch decoded {
@@ -488,7 +539,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
                 if let asrResult = payload.result {
                     let diff = tracker.apply(asrResult)
                     if !diff.newlyDefinite.isEmpty || !diff.partial.isEmpty {
-                        AppLog.shared.info("Doubao", "rx definiteCount=\(diff.newlyDefinite.count) partialLen=\(diff.partial.count) isLast=\(isLast)")
+                        AppLog.shared.info("Doubao", "rx id=\(streamID) definiteCount=\(diff.newlyDefinite.count) partialLen=\(diff.partial.count) isLast=\(isLast)")
                     }
                     onTranscriptUpdate?(diff.newlyDefinite, diff.partial)
                 }
@@ -499,6 +550,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
             }
         } catch {
             onError?(error.localizedDescription)
+            disconnectActiveLocked()
         }
     }
 
@@ -506,8 +558,7 @@ final class DoubaoClient: NSObject, URLSessionWebSocketDelegate {
     private func disconnectActiveLocked() {
         isClosing = true
         isConnected = false
-        pendingAudioChunks.removeAll()
-        replayAudioChunks.removeAll()
+        startupAudio = StartupAudio()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
     }

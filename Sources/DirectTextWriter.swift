@@ -69,7 +69,7 @@ final class DirectTextWriter {
         }
     }
 
-    func applyTranscript(newlyDefinite: [String], partial: String) {
+    func applyTranscript(newlyDefinite: [String], partial: String, firstStreamID: Int? = nil) {
         let committedText = newlyDefinite.joined()
         if !committedText.isEmpty {
             AppConfig.shared.recordWrittenCharacters(committedText)
@@ -79,6 +79,7 @@ final class DirectTextWriter {
             let op = self.diffEngine.apply(newlyDefinite: newlyDefinite, partial: partial)
             guard !op.isEmpty else { return }
             self.postWriteOp(op)
+            if let id = firstStreamID { AppLog.shared.info("Perf", "id=\(id) directCallReturned") }
         }
     }
 

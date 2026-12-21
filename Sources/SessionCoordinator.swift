@@ -6,6 +6,7 @@ import CoreGraphics
 
 /// 应用实时状态
 enum SuiShengState: Equatable {
+    case startingMic
     case standby                    // 待命：已在随声输入法中，一直在听
     case writing                    // 书写中：正在往输入框写字
     case paused                     // 已暂停：手动暂停，已关麦
@@ -17,6 +18,7 @@ enum SuiShengState: Equatable {
 
     var statusText: String {
         switch self {
+        case .startingMic: return "正在打开麦克风"
         case .standby: return "待命中"
         case .writing: return "正在书写"
         case .paused: return "已暂停"
@@ -33,7 +35,7 @@ enum SuiShengState: Equatable {
 final class SessionCoordinator: ObservableObject {
     static let shared = SessionCoordinator()
 
-    @Published private(set) var state: SuiShengState = .standby
+    @Published private(set) var state: SuiShengState = .inactiveInputSource
     @Published private(set) var isPaused: Bool = false
     @Published private(set) var noCursorFlashCount: Int = 0
 
@@ -53,6 +55,12 @@ final class SessionCoordinator: ObservableObject {
     private var deactivateDebounceTimer: DispatchWorkItem?
     private var sessionHasWrittenText = false
     private let audioLock = NSLock()
+    // audioLock protects VAD, pre-roll and the transition to live audio.
+    private var preRoll = PCMByteRingBuffer(capacity: 16000)
+    private var detectedAt: DispatchTime?
+    private var lastSpeechFrame: DispatchTime?
+    private var warmup = WarmupTiming()
+    private var resumeUntil = DispatchTime.now()
     private var isStreamingAudio = false
     private var sessionActive = false
     private var isFinishingSession = false
@@ -62,8 +70,12 @@ final class SessionCoordinator: ObservableObject {
     private var currentWriteEngine: WriteEngine = .imk
     private var hasPromptedMissingAX = false
     private var lastNoControllerLogTime: Date = .distantPast
+    private var lastAppSwitch: TimeInterval = 0
+    private var rapidSwitchUntil: TimeInterval = 0
+    private let speechCheck = DispatchSemaphore(value: 1)
     private var lastRebindAttemptTime: Date = .distantPast
     private var activationTimer: DispatchWorkItem?
+    private var streamID = 0
     private var idleTimer: DispatchWorkItem?
     private var finishFallbackTimer: DispatchWorkItem?
     private var inputSourceDebounceTimer: DispatchWorkItem?
@@ -199,10 +211,6 @@ final class SessionCoordinator: ObservableObject {
 
         // 由音频串行队列幂等保证开麦，彻底消除 stop/start 异步交错竞态
         mic.ensureRunning(preferredDeviceUID: config.selectedMicrophoneUID)
-
-        if !sessionActive {
-            updateState(.standby)
-        }
     }
 
     // MARK: - 系统休眠/锁屏/屏保 & 输入法切换监听
@@ -274,7 +282,7 @@ final class SessionCoordinator: ObservableObject {
             guard let self, !self.isInternalRebinding else { return }
             if self.inputSource.isSuiShengSelected() {
                 AppLog.shared.info("Core", "input source settled -> SuiSheng (mic ON)")
-                self.vad.reset()
+                self.resetCapture()
                 self.refreshListeningState()
                 self.prewarmIfReady(reason: "inputSource")
             } else {
@@ -346,13 +354,21 @@ final class SessionCoordinator: ObservableObject {
     func controllerDidActivate(_ controller: SuiShengInputController) {
         let handle = {
             let newBundle = controller.currentBundleID()
-            AppLog.shared.info("IMK", "controllerDidActivate bundle=\(newBundle) waiting=\(self.waitingForActivation)")
             let hadPendingDeactivate = (self.deactivateDebounceTimer != nil)
             self.deactivateDebounceTimer?.cancel()
             self.deactivateDebounceTimer = nil
 
             let previous = self.activeController
             let previousBundle = self.activeControllerBundleID
+            if !previousBundle.isEmpty, previousBundle != newBundle {
+                let now = ProcessInfo.processInfo.systemUptime
+                // Only debounce repeated app switches. Preserve the first switch and
+                // use the 500 ms microphone pre-roll once the destination settles.
+                if now - self.lastAppSwitch < 0.6 {
+                    self.rapidSwitchUntil = now + 0.40
+                }
+                self.lastAppSwitch = now
+            }
             self.activeController = controller
             self.activeControllerBundleID = newBundle
 
@@ -373,7 +389,7 @@ final class SessionCoordinator: ObservableObject {
                 self.activationTimer?.cancel()
                 self.activationTimer = nil
                 self.beginDoubaoStream(engine: .imk)
-            } else if !self.sessionActive {
+            } else if !self.sessionActive, ProcessInfo.processInfo.systemUptime >= self.rapidSwitchUntil {
                 self.prewarmIfReady(reason: "windowActivate")
             }
         }
@@ -382,7 +398,6 @@ final class SessionCoordinator: ObservableObject {
 
     func controllerDidDeactivate(_ controller: SuiShengInputController) {
         let handle = {
-            AppLog.shared.info("IMK", "controllerDidDeactivate sessionActive=\(self.sessionActive)")
             guard self.activeController === controller else { return }
 
             // 若当前正在建连且尚未落字，给 80ms 防抖避免 Codex/Electron 5~10ms 假失焦把连接掐断
@@ -437,7 +452,10 @@ final class SessionCoordinator: ObservableObject {
 
     private func observeConfig() {
         config.$vadSensitivity
-            .sink { [weak self] val in self?.vad.sensitivity = val }
+            .sink { [weak self] val in
+                guard let self else { return }
+                self.audioLock.withLock { self.vad.sensitivity = val }
+            }
             .store(in: &cancellables)
 
         config.$apiKey
@@ -447,18 +465,29 @@ final class SessionCoordinator: ObservableObject {
     }
 
     private func bindCallbacks() {
+        mic.onCaptureReset = { [weak self] in self?.resetCapture() }
         mic.onPCMFrame = { [weak self] frame in
             self?.handleAudioFrame(frame)
         }
-        mic.onError = { [weak self] msg in
-            DispatchQueue.main.async {
-                self?.updateState(.error(msg))
-            }
+        mic.onStarting = { [weak self] in
+            self?.updateMicrophoneState(.startingMic)
+        }
+        mic.onReady = { [weak self] in
+            self?.updateMicrophoneState(.standby)
+        }
+        mic.onError = { [weak self] message in
+            self?.updateMicrophoneState(.error(message))
         }
 
-        doubao.onConnected = { [weak self] prewarmHit, connectMs in
+        doubao.onHandshake = { [weak self] ms in
             DispatchQueue.main.async {
-                guard let self, self.sessionActive else { return }
+                self?.warmup.record(milliseconds: ms)
+            }
+        }
+        doubao.onConnected = { [weak self] prewarmHit, connectMs in
+            let callbackID = self?.doubao.streamID
+            DispatchQueue.main.async {
+                guard let self, self.streamID == callbackID, self.sessionActive else { return }
                 self.perfPrewarmHit = prewarmHit
                 self.perfWsConnectMs = connectMs
                 self.perfWsConnectedAt = Date()
@@ -468,42 +497,49 @@ final class SessionCoordinator: ObservableObject {
         doubao.onPrewarmExpired = { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 guard let self else { return }
-                // 仅在用户 45 秒内有键鼠活动时自动续期 1 条空闲热备，闲置不浪费连接
-                guard self.isUserActiveWithin(seconds: 45.0) else { return }
+                // 连续口述时可能完全没有键鼠活动。
+                guard DispatchTime.now() < self.resumeUntil || self.isUserActiveWithin(seconds: 45) else { return }
                 self.prewarmIfReady(reason: "refreshActive")
             }
         }
 
         doubao.onTranscriptUpdate = { [weak self] newlyDefinite, partial in
+            let callbackID = self?.doubao.streamID
             DispatchQueue.main.async {
-                guard let self, (self.sessionActive || self.isFinishingSession) else { return }
+                guard let self, self.streamID == callbackID, (self.sessionActive || self.isFinishingSession) else { return }
                 if !newlyDefinite.isEmpty || !partial.isEmpty {
                     self.sessionHasWrittenText = true
                 }
-                if !self.perfFirstCharLogged && (!newlyDefinite.isEmpty || !partial.isEmpty) {
+                let firstText = !self.perfFirstCharLogged && self.sessionHasWrittenText
+                if firstText {
                     self.perfFirstCharLogged = true
                     let now = Date()
                     let totalMs = self.perfSpeechStart.map { Int(now.timeIntervalSince($0) * 1000) } ?? 0
                     let serverMs = self.perfWsConnectedAt.map { Int(now.timeIntervalSince($0) * 1000) } ?? 0
                     let eng = self.currentWriteEngine == .imk ? "IMK" : "DirectUnicode"
-                    AppLog.shared.info("Perf", "app=\(self.perfAppBundleID) engine=\(eng) prewarm=\(self.perfPrewarmHit ? "hit" : "miss") wsConnect=\(self.perfWsConnectMs)ms serverFirstText=\(serverMs)ms totalToFirstChar=\(totalMs)ms")
+                    AppLog.shared.info("Perf", "app=\(self.perfAppBundleID) engine=\(eng) prewarm=\(self.perfPrewarmHit ? "hit" : "miss") wsConnect=\(self.perfWsConnectMs)ms serverFirstText=\(serverMs)ms totalToFirstChar=\(totalMs)ms id=\(self.streamID)")
                 }
                 switch self.currentWriteEngine {
                 case .imk:
-                    guard let ctrl = self.activeController else { return }
+                    guard let ctrl = self.activeController else {
+                        if firstText { AppLog.shared.info("Perf", "id=\(self.streamID) writeSkipped=noController") }
+                        return
+                    }
                     for sentence in newlyDefinite {
                         ctrl.commitText(sentence)
                     }
                     ctrl.updateMarkedText(partial)
+                    if firstText { AppLog.shared.info("Perf", "id=\(self.streamID) imkCallReturned") }
                 case .directUnicode:
-                    DirectTextWriter.shared.applyTranscript(newlyDefinite: newlyDefinite, partial: partial)
+                    DirectTextWriter.shared.applyTranscript(newlyDefinite: newlyDefinite, partial: partial, firstStreamID: firstText ? self.streamID : nil)
                 }
             }
         }
 
         doubao.onSessionFinished = { [weak self] in
+            let callbackID = self?.doubao.streamID
             DispatchQueue.main.async {
-                guard let self, (self.sessionActive || self.isFinishingSession) else { return }
+                guard let self, self.streamID == callbackID, (self.sessionActive || self.isFinishingSession) else { return }
                 self.finishFallbackTimer?.cancel()
                 self.finishFallbackTimer = nil
                 if self.currentWriteEngine == .imk {
@@ -515,17 +551,17 @@ final class SessionCoordinator: ObservableObject {
                 self.isFinishingSession = false
                 self.setStreamingAudio(false)
                 self.refreshListeningState()
-                if self.isUserActiveWithin(seconds: 45.0) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                        self?.prewarmIfReady(reason: "afterFinish")
-                    }
-                }
+                self.idleTimer?.cancel()
+                self.idleTimer = nil
+                AppLog.shared.info("Perf", "id=\(self.streamID) finished text=\(self.perfFirstCharLogged)")
+                self.prewarmIfReady(reason: "afterFinish")
             }
         }
 
         doubao.onError = { [weak self] msg in
+            let callbackID = self?.doubao.streamID
             DispatchQueue.main.async {
-                guard let self, (self.sessionActive || self.isFinishingSession || self.waitingForActivation) else { return }
+                guard let self, self.streamID == callbackID, (self.sessionActive || self.isFinishingSession || self.waitingForActivation) else { return }
                 self.finishFallbackTimer?.cancel()
                 self.finishFallbackTimer = nil
                 if self.currentWriteEngine == .imk {
@@ -537,7 +573,10 @@ final class SessionCoordinator: ObservableObject {
                 self.isFinishingSession = false
                 self.waitingForActivation = false
                 self.setStreamingAudio(false)
+                self.idleTimer?.cancel()
+                self.idleTimer = nil
                 self.updateState(.error(msg))
+                self.prewarmIfReady(reason: "afterError")
                 // 3 秒后自动恢复待命，不卡死在错误态
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                     if case .error = self.state {
@@ -550,42 +589,49 @@ final class SessionCoordinator: ObservableObject {
 
     // MARK: - 音频帧与会话流转
 
-    private func handleAudioFrame(_ frame: Data) {
-        let speaking = vad.process(pcm16: frame)
-
-        var chunkToSend: Data?
-        var currentlyStreaming = false
-        audioLock.lock()
-        currentlyStreaming = isStreamingAudio
-        if currentlyStreaming {
-            audioSendBuffer.append(frame)
-            let targetBytes = (streamedAudioBytes < fastStartThresholdBytes) ? fastStartChunkBytes : steadyChunkBytes
-            if audioSendBuffer.count >= targetBytes {
-                chunkToSend = audioSendBuffer
-                streamedAudioBytes += audioSendBuffer.count
-                audioSendBuffer.removeAll(keepingCapacity: true)
-            }
-        }
-        audioLock.unlock()
-
-        if currentlyStreaming {
-            if let chunk = chunkToSend {
-                doubao.sendAudio(chunk)
-            }
-            if speaking {
-                DispatchQueue.main.async { self.resetIdleTimer() }
-            }
-            return
-        }
-
-        // 未在会话中：检测到人声时尝试启动
-        guard speaking else { return }
-        DispatchQueue.main.async { [weak self] in
-            self?.tryStartSessionOnSpeech()
+    private func resetCapture() {
+        audioLock.withLock {
+            preRoll.clear()
+            detectedAt = nil
+            vad.reset()
         }
     }
 
-    private func tryStartSessionOnSpeech() {
+    private func handleAudioFrame(_ frame: Data) {
+        audioLock.lock()
+        let speaking = vad.process(pcm16: frame)
+        if speaking {
+            if detectedAt == nil { detectedAt = .now() }
+        } else {
+            detectedAt = nil
+        }
+        if isStreamingAudio {
+            if speaking { lastSpeechFrame = .now() }
+            audioSendBuffer.append(frame)
+            let targetBytes = streamedAudioBytes < fastStartThresholdBytes ? fastStartChunkBytes : steadyChunkBytes
+            if audioSendBuffer.count >= targetBytes {
+                doubao.sendAudio(audioSendBuffer)
+                streamedAudioBytes += audioSendBuffer.count
+                audioSendBuffer.removeAll(keepingCapacity: true)
+            }
+            audioLock.unlock()
+            return
+        }
+        preRoll.append(frame)
+        audioLock.unlock()
+
+        // 未在会话中：检测到人声时尝试启动
+        // Keep at most one focus request while an application is slow to respond.
+        guard speaking, speechCheck.wait(timeout: .now()) == .success else { return }
+        Task { @MainActor in
+            defer { self.speechCheck.signal() }
+            await self.tryStartSessionOnSpeech()
+        }
+    }
+
+    @MainActor
+    private func tryStartSessionOnSpeech() async {
+        guard ProcessInfo.processInfo.systemUptime >= rapidSwitchUntil else { return }
         guard !isPaused, !isSystemSleeping, !sessionActive, !waitingForActivation else { return }
         guard inputSource.isSuiShengSelected() else { return }
         guard config.hasCredentials else {
@@ -663,7 +709,17 @@ final class SessionCoordinator: ObservableObject {
             guard now.timeIntervalSince(lastRebindAttemptTime) >= 0.8 else { return }
             lastRebindAttemptTime = now
 
-            let focused = AutoFocusManager.shared.focusBestInputInFrontmostWindow()
+            let originalPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let originalController = activeController
+            let isCurrent = {
+                !self.isPaused && !self.isSystemSleeping && !self.sessionActive
+                    && self.activeController === originalController
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == originalPID
+                    && self.inputSource.isSuiShengSelected()
+                    && !self.isUserRecentlyOperatingHardware(within: Date().timeIntervalSince(now))
+            }
+            let focused = await AutoFocusManager.shared.focusBestInputInFrontmostWindow(isCurrent: isCurrent)
+            guard focused || isCurrent() else { return }
             AppLog.shared.info("Session", "speech (no cursor) frontApp=\(frontBundle) autoFocused=\(focused)")
             guard focused else {
                 // 若 IMK 其实已处于激活状态且 AutoFocus 未找到更优输入框，不锁死用户，降级走 IMK
@@ -678,60 +734,7 @@ final class SessionCoordinator: ObservableObject {
 
             // 快速检查焦点落定（45ms 首检，若 Electron 切换稍慢再补检一次 +55ms，消除 1.5s 干等）
             waitingForActivation = true
-            let evaluateFocus: (Bool) -> Void = { [weak self] allowRetry in
-                guard let self, self.waitingForActivation else { return }
-                let focusCheck = AutoFocusManager.shared.verifyCurrentFocus()
-                let landedOnEditable: Bool
-                switch focusCheck {
-                case .editable:
-                    landedOnEditable = true
-                case .unavailable:
-                    landedOnEditable = (self.activeController != nil || AutoFocusManager.shared.didClickKnownChatComposer)
-                case .nonEditable, .securePassword:
-                    landedOnEditable = AutoFocusManager.shared.didClickKnownChatComposer
-                }
-
-                if landedOnEditable {
-                    self.waitingForActivation = false
-                    if self.activeController != nil {
-                        self.beginDoubaoStream(engine: .imk)
-                    } else {
-                        AppLog.shared.info("Session", "focus settled -> begin DirectUnicode stream in \(frontBundle)")
-                        self.beginDoubaoStream(engine: .directUnicode)
-                    }
-                    return
-                }
-
-                if allowRetry {
-                    let retryWork = DispatchWorkItem { [weak self] in
-                        guard let self, self.waitingForActivation else { return }
-                        self.waitingForActivation = false
-                        let check2 = AutoFocusManager.shared.verifyCurrentFocus()
-                        let ok2: Bool
-                        switch check2 {
-                        case .editable: ok2 = true
-                        case .unavailable: ok2 = (self.activeController != nil || AutoFocusManager.shared.didClickKnownChatComposer)
-                        case .nonEditable, .securePassword: ok2 = AutoFocusManager.shared.didClickKnownChatComposer
-                        }
-                        if ok2 {
-                            self.beginDoubaoStream(engine: self.activeController != nil ? .imk : .directUnicode)
-                        } else {
-                            AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
-                            self.noCursorFlashCount += 1
-                        }
-                    }
-                    self.activationTimer = retryWork
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.055, execute: retryWork)
-                } else {
-                    self.waitingForActivation = false
-                    AppLog.shared.warn("Session", "auto-focus did not land on editable input -> skip writing")
-                    self.noCursorFlashCount += 1
-                }
-            }
-
-            let work = DispatchWorkItem { evaluateFocus(true) }
-            activationTimer = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
+            scheduleFocusCheck(retry: false)
             return
         }
 
@@ -763,6 +766,32 @@ final class SessionCoordinator: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
     }
 
+    private func scheduleFocusCheck(retry: Bool) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.waitingForActivation else { return }
+            let manager = AutoFocusManager.shared
+            let ready: Bool
+            switch manager.verifyCurrentFocus() {
+            case .editable: ready = true
+            case .unavailable: ready = self.activeController != nil || manager.didClickKnownChatComposer
+            case .nonEditable: ready = manager.didClickKnownChatComposer
+            case .securePassword: ready = false
+            }
+            if !ready && !retry {
+                self.scheduleFocusCheck(retry: true)
+                return
+            }
+            self.waitingForActivation = false
+            if ready {
+                self.beginDoubaoStream(engine: self.activeController == nil ? .directUnicode : .imk)
+            } else {
+                self.noCursorFlashCount += 1
+            }
+        }
+        activationTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (retry ? 0.055 : 0.045), execute: work)
+    }
+
     private func logThrottled(_ message: String) {
         let now = Date()
         if now.timeIntervalSince(lastNoControllerLogTime) >= 1.5 {
@@ -782,6 +811,14 @@ final class SessionCoordinator: ObservableObject {
 
     private func beginDoubaoStream(engine: WriteEngine) {
         guard !sessionActive else { return }
+        if isFinishingSession {
+            // Speech resumed before the previous final packet arrived.
+            if currentWriteEngine == .imk {
+                activeController?.commitMarkedTextIfNeeded()
+            } else {
+                DirectTextWriter.shared.commitInPlaceOnUserKey()
+            }
+        }
         currentWriteEngine = engine
         if engine == .directUnicode {
             DirectTextWriter.shared.resetSession()
@@ -792,32 +829,41 @@ final class SessionCoordinator: ObservableObject {
         perfPrewarmHit = false
         perfFirstCharLogged = false
         sessionHasWrittenText = false
-        if engine == .imk, let ctrl = activeController {
-            perfAppBundleID = ctrl.currentBundleID()
+        if engine == .imk, activeController != nil {
+            perfAppBundleID = activeControllerBundleID
         } else {
             perfAppBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
         }
-        AutoFocusManager.shared.rememberCurrentEditableFocusIfAny()
-        AppLog.shared.info("Session", "beginDoubaoStream app=\(perfAppBundleID) engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
+        streamID += 1
+        AppLog.shared.info("Session", "beginDoubaoStream id=\(streamID) app=\(perfAppBundleID) engine=\(engine == .imk ? "IMK" : "DirectUnicode")")
         finishFallbackTimer?.cancel()
         finishFallbackTimer = nil
         sessionActive = true
         isFinishingSession = false
-        setStreamingAudio(true, clearBuffer: true)
         updateState(.writing)
-
-        doubao.connect(using: config)
-        let preRoll = mic.consumePreRoll()
-        if !preRoll.isEmpty {
-            doubao.sendAudio(preRoll)
-        }
-        resetIdleTimer()
+        doubao.connect(using: config, streamID: streamID)
+        // Keep the pre-roll and live chunks in FIFO order. No synchronous wait
+        // on the microphone queue and no frame can belong to both buffers.
+        audioLock.lock()
+        let buffered = preRoll.consumeAll()
+        let now = DispatchTime.now()
+        let vadMs = detectedAt.map { Int((now.uptimeNanoseconds - $0.uptimeNanoseconds) / 1_000_000) }
+        let rms = Int(vad.triggerRMS * 32768)
+        let snr = Int(vad.triggerSNR)
+        if !buffered.isEmpty { doubao.sendAudio(buffered) }
+        isStreamingAudio = true
+        audioSendBuffer.removeAll(keepingCapacity: true)
+        streamedAudioBytes = 0
+        lastSpeechFrame = now
+        audioLock.unlock()
+        AppLog.shared.info("Perf", "id=\(streamID) vadToStreamMs=\(vadMs ?? -1) preRollMs=\(buffered.count / 32) rms=\(rms) snrDb=\(snr)")
+        scheduleIdleCheck()
     }
 
     private func abortVoiceSessionImmediately(reason: String) {
         let run = {
             guard self.sessionActive || self.isFinishingSession || self.waitingForActivation else { return }
-            AppLog.shared.info("Session", "abort voice session immediately reason=\(reason)")
+            AppLog.shared.info("Session", "abort voice session immediately reason=\(reason) id=\(self.streamID) text=\(self.perfFirstCharLogged)")
             self.waitingForActivation = false
             self.activationTimer?.cancel()
             self.activationTimer = nil
@@ -833,8 +879,7 @@ final class SessionCoordinator: ObservableObject {
             self.setStreamingAudio(false, clearBuffer: true)
             self.doubao.disconnect()
             DirectTextWriter.shared.resetSession()
-            _ = self.mic.consumePreRoll()
-            self.vad.reset()
+            self.resetCapture()
             self.refreshListeningState()
         }
         if Thread.isMainThread {
@@ -864,6 +909,7 @@ final class SessionCoordinator: ObservableObject {
             let fallback = DispatchWorkItem { [weak self] in
                 guard let self, self.isFinishingSession else { return }
                 self.isFinishingSession = false
+                AppLog.shared.info("Perf", "id=\(self.streamID) finishTimeout")
                 if self.currentWriteEngine == .imk {
                     self.activeController?.commitMarkedTextIfNeeded()
                 } else {
@@ -872,6 +918,7 @@ final class SessionCoordinator: ObservableObject {
                 self.doubao.disconnect()
                 if refreshAfter {
                     self.refreshListeningState()
+                    self.prewarmIfReady(reason: "finishTimeout")
                 }
             }
             finishFallbackTimer = fallback
@@ -903,15 +950,29 @@ final class SessionCoordinator: ObservableObject {
         return remaining
     }
 
-    private func resetIdleTimer() {
-        idleTimer?.cancel()
-        let timeout = max(2.0, config.idleReturnSeconds)
-        let work = DispatchWorkItem { [weak self] in
-            // 安静超时：断开豆包连接省钱，不切走输入法避免来回跳动
-            self?.endVoiceSession()
+    // Read the latest VAD timestamp only when a deadline is due.
+    private func scheduleIdleCheck() {
+        guard sessionActive, let last = audioLock.withLock({ lastSpeechFrame }) else { return }
+        let deadline = last + max(2.0, config.idleReturnSeconds)
+        let now = DispatchTime.now()
+        if now >= deadline {
+            resumeUntil = now + .seconds(14)
+            AppLog.shared.info("Perf", "id=\(streamID) idleFinish text=\(perfFirstCharLogged)")
+            endVoiceSession()
+            return
         }
-        idleTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+        let lead = warmup.leadMs
+        let warmAt = deadline - .milliseconds(lead)
+        if now >= warmAt {
+            AppLog.shared.info("Perf", "id=\(streamID) prepareNext leadMs=\(lead)")
+            doubao.prewarm(using: config, reason: "beforeIdle", allowActive: true)
+        }
+        let check = DispatchWorkItem { [weak self] in
+            self?.idleTimer = nil
+            self?.scheduleIdleCheck()
+        }
+        idleTimer = check
+        DispatchQueue.main.asyncAfter(deadline: now >= warmAt ? deadline : warmAt, execute: check)
     }
 
     /// 距离用户本人真实按键的空闲秒数（已排除 DirectTextWriter 的合成按键）
@@ -940,6 +1001,19 @@ final class SessionCoordinator: ObservableObject {
         let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
         let mouseDownIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
         return min(keyIdle, min(mouseMoveIdle, mouseDownIdle)) < seconds
+    }
+
+    private func updateMicrophoneState(_ newState: SuiShengState) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isPaused, !self.isSystemSleeping,
+                  self.inputSource.isSuiShengSelected(), self.config.hasCredentials else { return }
+            if case .error = newState {
+                self.endVoiceSession(refreshAfter: false)
+            } else if self.sessionActive {
+                return
+            }
+            self.updateState(newState)
+        }
     }
 
     private func updateState(_ newState: SuiShengState) {
