@@ -31,6 +31,10 @@ fi
 echo "==> 编译 ($ARCH)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+xcrun clang -fobjc-arc -fobjc-exceptions -target "$ARCH-apple-macos13.0" \
+  -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+  -c Sources/AudioTap.m -o build/AudioTap.o
+
 swiftc -swift-version 5 -O -whole-module-optimization \
   -module-cache-path "$MODCACHE" \
   -target "$ARCH-apple-macos13.0" \
@@ -41,7 +45,7 @@ swiftc -swift-version 5 -O -whole-module-optimization \
   -framework AVFoundation -framework CoreAudio -framework AudioToolbox -framework Accelerate \
   -framework SwiftUI -framework ServiceManagement -lz \
   "$SPEEX_LIB" \
-  Sources/*.swift \
+  Sources/*.swift build/AudioTap.o \
   -o "$APP/Contents/MacOS/SuiSheng"
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"

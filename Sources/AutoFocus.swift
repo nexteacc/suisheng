@@ -27,11 +27,7 @@ final class AutoFocusManager {
 
     /// 跨任意窗口尺寸通用的「活输入框记忆」：存的是系统活 AXUIElement 句柄而非死坐标，
     /// 窗口从全屏缩小、拖动或分屏后，每次都会实时读取它的最新屏幕位置。
-    private struct RememberedInput {
-        let element: AXUIElement
-        let savedAt: Date
-    }
-    private var rememberedInputs: [pid_t: RememberedInput] = [:]
+    private var rememberedInputs: [pid_t: AXUIElement] = [:]
 
     /// 当前系统焦点的三态核验结果（用于在 Electron/浏览器假占 IMK 通道时识别是否真的有闪烁光标）
     enum FocusVerification {
@@ -49,7 +45,10 @@ final class AutoFocusManager {
         let isSearch: Bool
     }
 
-    private init() {}
+    private init() {
+        // Busy clients must not hold the input method's event loop for seconds.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.03)
+    }
 
     /// 是否已获得「辅助功能」权限
     func isAccessibilityGranted() -> Bool {
@@ -71,6 +70,16 @@ final class AutoFocusManager {
             return true
         }
         return false
+    }
+
+    /// 唤醒指定应用的 Chromium/Electron 辅助功能树（每 PID 仅执行一次）
+    func ensureEnhancedAccessibility(for pid: pid_t) {
+        guard isAccessibilityGranted(), !enhancedPIDs.contains(pid) else { return }
+        if enhancedPIDs.count > 64 { enhancedPIDs.removeAll(keepingCapacity: true) }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        enhancedPIDs.insert(pid)
     }
 
     /// 毫秒级核验当前系统焦点：
@@ -95,30 +104,22 @@ final class AutoFocusManager {
         return .nonEditable(role)
     }
 
-    /// 记录当前已成功写入的输入框活句柄，供后续点空白处失焦时 <1ms 秒找回（任意窗口尺寸通用）
-    func rememberCurrentEditableFocusIfAny() {
-        guard isAccessibilityGranted() else { return }
-        let sysWide = AXUIElementCreateSystemWide()
-        guard let focused = copyElementAttribute(sysWide, attribute: kAXFocusedUIElementAttribute as String),
-              !isSecurePasswordField(focused),
-              isEditableTextElement(focused) else { return }
-        rememberElementIfValid(focused)
-    }
-
     private func rememberElementIfValid(_ el: AXUIElement) {
         guard let pid = pidOfElement(el),
               let frame = frameOfElement(el),
               frame.width >= 30, frame.height >= 16 else { return }
-        if rememberedInputs.count > 48 {
-            rememberedInputs.removeAll(keepingCapacity: true)
+        if rememberedInputs.count >= 16, rememberedInputs[pid] == nil,
+           let evictedPID = rememberedInputs.keys.first {
+            rememberedInputs.removeValue(forKey: evictedPID)
         }
-        rememberedInputs[pid] = RememberedInput(element: el, savedAt: Date())
+        rememberedInputs[pid] = el
     }
 
     /// 尝试把光标放入当前眼前最合理的输入框中。
     /// 返回 true 表示已触发聚焦或点击。
-    @discardableResult
-    func focusBestInputInFrontmostWindow() -> Bool {
+    @MainActor
+    func focusBestInputInFrontmostWindow(isCurrent: () -> Bool) async -> Bool {
+        var searched = Set<pid_t>()
         didClickKnownChatComposer = false
         guard isAccessibilityGranted() else {
             AppLog.shared.warn("AutoFocus", "Accessibility not granted")
@@ -158,30 +159,32 @@ final class AutoFocusManager {
         if let frontApp = NSWorkspace.shared.frontmostApplication {
             let bundleID = frontApp.bundleIdentifier ?? ""
             if bundleID != AppConfig.bundleID && bundleID != "com.apple.finder" {
-                if tryFocusInApplication(pid: frontApp.processIdentifier, bundleID: bundleID, mouseLoc: mouseLoc, activateApp: false) {
+                if searched.insert(frontApp.processIdentifier).inserted, await tryFocusInApplication(isCurrent: isCurrent, pid: frontApp.processIdentifier, bundleID: bundleID, mouseLoc: mouseLoc, activateApp: false) {
                     AppLog.shared.info("AutoFocus", "step2 frontmost app=\(bundleID)")
                     return true
                 }
             }
         }
 
+        guard isCurrent() else { return false }
         // 3. 鼠标压着某个后台可见窗口时，检查该窗口里的主输入框
         if let hit = elementAtPosition(sysWide, point: mouseLoc),
            let pid = pidOfElement(hit),
            let running = NSRunningApplication(processIdentifier: pid) {
             let bundleID = running.bundleIdentifier ?? ""
             if bundleID != AppConfig.bundleID && bundleID != "com.apple.finder" {
-                if tryFocusInApplication(pid: pid, bundleID: bundleID, mouseLoc: mouseLoc, activateApp: true) {
+                if searched.insert(pid).inserted, await tryFocusInApplication(isCurrent: isCurrent, pid: pid, bundleID: bundleID, mouseLoc: mouseLoc, activateApp: true) {
                     AppLog.shared.info("AutoFocus", "step3 hovered window app=\(bundleID)")
                     return true
                 }
             }
         }
 
+        guard isCurrent() else { return false }
         // 4. 关掉备忘录等窗口后，当前激活软件成了“0 窗口空壳”或桌面：
         //    按屏幕从前到后（z-order）查找眼前最靠上的可见正常窗口
         if let topApp = findTopmostVisibleWindowApp() {
-            if tryFocusInApplication(pid: topApp.pid, bundleID: topApp.bundleID, mouseLoc: mouseLoc, activateApp: true) {
+            if searched.insert(topApp.pid).inserted, await tryFocusInApplication(isCurrent: isCurrent, pid: topApp.pid, bundleID: topApp.bundleID, mouseLoc: mouseLoc, activateApp: true) {
                 AppLog.shared.info("AutoFocus", "step4 topmost visible app=\(topApp.bundleID)")
                 return true
             }
@@ -193,20 +196,17 @@ final class AutoFocusManager {
 
     // MARK: - 在指定应用窗口中定位输入框
 
+    @MainActor
     private func tryFocusInApplication(
+        isCurrent: () -> Bool,
         pid: pid_t,
         bundleID: String,
         mouseLoc: CGPoint,
         activateApp: Bool
-    ) -> Bool {
+    ) async -> Bool {
         let appEl = AXUIElementCreateApplication(pid)
         // 仅对尚未唤醒过的应用设置一次辅助功能树开关，减少重复跨进程 IPC
-        if !enhancedPIDs.contains(pid) {
-            if enhancedPIDs.count > 64 { enhancedPIDs.removeAll(keepingCapacity: true) }
-            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            enhancedPIDs.insert(pid)
-        }
+        ensureEnhancedAccessibility(for: pid)
 
         // 先拿聚焦窗口，拿不到（后台未激活软件常见）再拿主窗口或第一个可见窗口
         let window: AXUIElement? = copyElementAttribute(appEl, attribute: kAXFocusedWindowAttribute as String)
@@ -231,7 +231,11 @@ final class AutoFocusManager {
         }
 
         // 首次或旧控件已销毁：24 层剪枝深搜（覆盖 Antigravity / 浏览器 / Codex 等深层 DOM）
-        let found = collectEditableElements(in: window, windowFrame: winFrame, maxNodes: 500, maxDepth: 24)
+        let found = await collectEditableElements(in: window, windowFrame: winFrame,
+                                                  maxNodes: 500, maxDepth: 24)
+        guard isCurrent(), let current = copyElementAttribute(appEl, attribute: kAXFocusedWindowAttribute as String)
+                ?? copyElementAttribute(appEl, attribute: kAXMainWindowAttribute as String)
+                ?? firstNormalWindow(of: appEl), CFEqual(current, window) else { return false }
         if !found.isEmpty {
             let candidates = found.map { $0.candidate }
             if let bestIdx = Self.pickBestCandidateIndex(candidates, mouseLocation: mouseLoc) {
@@ -306,7 +310,7 @@ final class AutoFocusManager {
     /// 兜底坐标点击前的安全校验：目标点下如果是按钮、菜单或弹窗，坚决不点
     private func isSafeToFallbackClick(at point: CGPoint) -> Bool {
         let sysWide = AXUIElementCreateSystemWide()
-        guard let hit = elementAtPosition(sysWide, point: point) else { return true }
+        guard let hit = elementAtPosition(sysWide, point: point) else { return false }
 
         let forbiddenRoles: Set<String> = [
             kAXButtonRole as String,
@@ -389,6 +393,7 @@ final class AutoFocusManager {
 
     private func activateElement(_ element: AXUIElement, preferredClickPoint: CGPoint) -> Bool {
         let err = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if err == .cannotComplete { return false }
         if err == .success {
             let sysWide = AXUIElementCreateSystemWide()
             if let focused = copyElementAttribute(sysWide, attribute: kAXFocusedUIElementAttribute as String),
@@ -429,8 +434,7 @@ final class AutoFocusManager {
 
     /// 使用活 AXUIElement 记忆快速找回输入框：实时校验元素仍存活、可编辑且落在当前窗口可视范围内
     private func tryFocusRememberedInput(for pid: pid_t, windowFrame: CGRect, activateApp: Bool) -> Bool {
-        guard let record = rememberedInputs[pid] else { return false }
-        let el = record.element
+        guard let el = rememberedInputs[pid] else { return false }
         guard isEditableTextElement(el),
               let liveFrame = frameOfElement(el),
               liveFrame.width >= 30, liveFrame.height >= 16,
@@ -445,12 +449,14 @@ final class AutoFocusManager {
         return activateElement(el, preferredClickPoint: clickPt)
     }
 
-    private func collectEditableElements(
+    // Nonisolated async work runs on the cooperative executor. Only inspect AX
+    // attributes here. Activation and the per-application cache stay on main.
+    private nonisolated func collectEditableElements(
         in root: AXUIElement,
         windowFrame: CGRect,
         maxNodes: Int,
         maxDepth: Int
-    ) -> [(element: AXUIElement, candidate: InputCandidate)] {
+    ) async -> [(element: AXUIElement, candidate: InputCandidate)] {
         // 明显不可能包含输入框的叶子/菜单角色，直接剪枝跳过，保证 24 层深搜依然毫秒级完成
         let prunedRoles: Set<String> = [
             kAXMenuBarRole as String,
@@ -467,32 +473,38 @@ final class AutoFocusManager {
         var results: [(AXUIElement, InputCandidate)] = []
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var head = 0
-        var visited = 0
-
-        while head < queue.count && visited < maxNodes {
+        let deadline = DispatchTime.now() + .milliseconds(300)
+        while head < queue.count && DispatchTime.now() < deadline {
             let (el, depth) = queue[head]
             head += 1
-            visited += 1
 
             let role = stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
             if prunedRoles.contains(role) { continue }
 
-            if isEditableTextElement(el), let frame = frameOfElement(el),
+            if isEditableTextElement(el, knownRole: role), let frame = frameOfElement(el),
                frame.width >= 30, frame.height >= 16,
                (windowFrame.isEmpty || windowFrame.intersects(frame)) {
                 let subrole = stringAttribute(el, attribute: kAXSubroleAttribute as String) ?? ""
                 let desc = (stringAttribute(el, attribute: kAXDescriptionAttribute as String) ?? "").lowercased()
+                let title = (stringAttribute(el, attribute: kAXTitleAttribute as String) ?? "").lowercased()
                 let placeholder = (stringAttribute(el, attribute: "AXPlaceholderValue") ?? "").lowercased()
-                let isSearch = (subrole == "AXSearchField")
+                let isTopSingleLineBar = (role == (kAXTextFieldRole as String))
+                    && !windowFrame.isEmpty
+                    && (frame.minY - windowFrame.minY) < 95
+                    && frame.height <= 42
+                let isSearchOrAddress = (subrole == "AXSearchField")
                     || (role == "AXSearchField")
+                    || isTopSingleLineBar
                     || desc.contains("search") || desc.contains("搜索")
-                    || placeholder.contains("search") || placeholder.contains("搜索")
-                results.append((el, InputCandidate(role: role, subrole: subrole, frame: frame, isSearch: isSearch)))
+                    || desc.contains("address") || desc.contains("url") || desc.contains("地址") || desc.contains("网址")
+                    || title.contains("address") || title.contains("地址")
+                    || placeholder.contains("search") || placeholder.contains("搜索") || placeholder.contains("网址")
+                results.append((el, InputCandidate(role: role, subrole: subrole, frame: frame, isSearch: isSearchOrAddress)))
                 continue
             }
 
-            guard depth < maxDepth else { continue }
-            for child in childrenOfElement(el) {
+            guard depth < maxDepth, queue.count < maxNodes else { continue }
+            for child in childrenOfElement(el, limit: maxNodes - queue.count) {
                 queue.append((child, depth + 1))
             }
         }
@@ -543,9 +555,9 @@ final class AutoFocusManager {
         return role == "AXSecureTextField" || subrole == "AXSecureTextField"
     }
 
-    private func isEditableTextElement(_ el: AXUIElement) -> Bool {
+    private func isEditableTextElement(_ el: AXUIElement, knownRole: String? = nil) -> Bool {
         // 单次读取 role + subrole，既跳过密码框又避免重复 AX IPC
-        let role = stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
+        let role = knownRole ?? stringAttribute(el, attribute: kAXRoleAttribute as String) ?? ""
         if role == "AXSecureTextField" { return false }
         let subrole = stringAttribute(el, attribute: kAXSubroleAttribute as String) ?? ""
         if subrole == "AXSecureTextField" { return false }
@@ -560,9 +572,10 @@ final class AutoFocusManager {
             "AXSearchField"
         ]
         if textRoles.contains(role) {
-            var settable: DarwinBoolean = false
-            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success {
-                return settable.boolValue
+            // 注意：Chromium/浏览器（如 Polar）的地址栏与网页输入框常返回 AXValue settable=false，
+            // 不能因此误判为不可编辑；仅当明确声明 AXEditable == false 时才视为只读。
+            if let explicitEditable = boolAttribute(el, attribute: "AXEditable"), !explicitEditable {
+                return false
             }
             return true
         }
@@ -593,11 +606,11 @@ final class AutoFocusManager {
         return (value as? NSNumber)?.boolValue
     }
 
-    private func childrenOfElement(_ el: AXUIElement) -> [AXUIElement] {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &value) == .success,
-              let arr = value as? [AXUIElement] else { return [] }
-        return arr
+    private func childrenOfElement(_ el: AXUIElement, limit: Int) -> [AXUIElement] {
+        var value: CFArray?
+        guard AXUIElementCopyAttributeValues(el, kAXChildrenAttribute as CFString, 0, limit, &value) == .success
+        else { return [] }
+        return value as? [AXUIElement] ?? []
     }
 
     private func frameOfElement(_ el: AXUIElement) -> CGRect? {

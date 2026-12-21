@@ -50,8 +50,8 @@ final class AppConfig: ObservableObject {
             HotKeyManager.shared.register(toggleShortcut)
         }
     }
-    /// 静默 8 秒自动断开豆包连接（省钱、不传静音）
-    let idleReturnSeconds: Double = 8.0
+    /// 静默 6 秒自动断开豆包连接（省钱、不传静音）
+    let idleReturnSeconds: Double = 6.0
     /// 是否已完成首次引导
     @Published var onboardingCompleted: Bool {
         didSet { defaults.set(onboardingCompleted, forKey: Keys.onboardingCompleted) }

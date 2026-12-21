@@ -28,7 +28,7 @@ enum DoubaoProtocol {
     }
 
     struct Utterance: Codable, Equatable {
-        let text: String
+        let text: String?
         let definite: Bool?
         let startTime: Int?
         let endTime: Int?
@@ -199,8 +199,8 @@ enum DoubaoProtocol {
             let payload = try JSONDecoder().decode(ServerPayload.self, from: payloadData)
             return .response(sequence: sequence, isLast: isLast, payload: payload)
         } catch {
-            let preview = String(data: payloadData, encoding: .utf8) ?? "<binary>"
-            throw ProtocolError.invalidJSON("\(error.localizedDescription) | \(preview)")
+            // Payloads may contain entire conversations.
+            throw ProtocolError.invalidJSON(error.localizedDescription)
         }
     }
 
@@ -324,31 +324,24 @@ final class UtteranceTracker {
     }
 
     func apply(_ result: DoubaoProtocol.ASRResult) -> Diff {
-        if let utterances = result.utterances, !utterances.isEmpty {
-            var newlyDefinite: [String] = []
-            var idx = committedCount
-
-            while idx < utterances.count && utterances[idx].definite == true {
-                let text = utterances[idx].text
-                if !text.isEmpty {
-                    newlyDefinite.append(text)
-                }
-                idx += 1
-            }
-            committedCount = idx
-
-            var partialParts: [String] = []
-            if idx < utterances.count {
-                for j in idx..<utterances.count {
-                    let text = utterances[j].text
-                    if !text.isEmpty {
-                        partialParts.append(text)
-                    }
-                }
-            }
-            return Diff(newlyDefinite: newlyDefinite, partial: partialParts.joined())
-        } else {
+        guard let utterances = result.utterances, !utterances.isEmpty else {
             return Diff(newlyDefinite: [], partial: result.text ?? "")
         }
+        // Silence markers can disappear from later packets. Count only text segments.
+        var newlyDefinite: [String] = []
+        var partial = ""
+        var textIndex = 0
+        for utterance in utterances {
+            guard let text = utterance.text, !text.isEmpty else { continue }
+            defer { textIndex += 1 }
+            guard textIndex >= committedCount else { continue }
+            if textIndex == committedCount && utterance.definite == true {
+                newlyDefinite.append(text)
+                committedCount += 1
+            } else {
+                partial += text
+            }
+        }
+        return Diff(newlyDefinite: newlyDefinite, partial: partial)
     }
 }

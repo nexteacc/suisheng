@@ -7,6 +7,8 @@ final class VoiceActivityDetector {
     /// 灵敏度 0.0（严格近场，抗杂音）~ 1.0（轻声也能触发）
     var sensitivity: Double = 0.65
 
+    private(set) var triggerRMS = 0.0
+    private(set) var triggerSNR = 0.0
     private var noiseFloorRMS: Double = 0.003
     private var consecutiveSpeechFrames: Int = 0
     private var consecutiveSilenceFrames: Int = 0
@@ -75,7 +77,9 @@ final class VoiceActivityDetector {
         if frameIsSpeech {
             consecutiveSpeechFrames += 1
             consecutiveSilenceFrames = 0
-            if consecutiveSpeechFrames >= speechTriggerFrames {
+            if consecutiveSpeechFrames >= speechTriggerFrames && !isSpeaking {
+                triggerRMS = rms
+                triggerSNR = snrDB
                 isSpeaking = true
             }
         } else {

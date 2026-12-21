@@ -64,7 +64,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 self.renderIcon(mode: .writing(phase: self.animPhase))
             }
             renderIcon(mode: .writing(phase: animPhase))
-        case .paused, .inactiveInputSource, .sleeping:
+        case .startingMic, .paused, .inactiveInputSource, .sleeping:
             renderIcon(mode: .paused)
         case .standby:
             renderIcon(mode: isFlashingNoCursor ? .flashAmber : .standby)
@@ -236,7 +236,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func makeStatusDot(for state: SuiShengState) -> NSImage {
         switch state {
         case .standby, .writing: return makeStatusDot(color: .systemGreen)
-        case .paused, .inactiveInputSource, .sleeping: return makeStatusDot(color: .systemGray)
+        case .startingMic, .paused, .inactiveInputSource, .sleeping: return makeStatusDot(color: .systemGray)
         case .missingCredentials, .missingMicPermission, .error: return makeStatusDot(color: .systemOrange)
         }
     }

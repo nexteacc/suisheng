@@ -5,3 +5,5 @@
 #include <speex/speex_preprocess.h>
 
 #endif /* SuiSheng_Bridging_Header_h */
+
+#import "AudioTap.h"
