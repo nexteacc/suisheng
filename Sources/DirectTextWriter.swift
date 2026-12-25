@@ -44,6 +44,47 @@ final class DirectDiffEngine {
     }
 }
 
+/// 精确追踪由 DirectTextWriter 刚发出的合成按键（避免 NSEvent 全局监听丢失 CGEvent userData 导致自我打断吞字）
+struct SyntheticKeyTracker {
+    private var backspaces = 0
+    private var backspaceDeadline: UInt64 = 0
+    private var unicodeBatches = 0
+    private var unicodeDeadline: UInt64 = 0
+    private let ttlNs: UInt64
+
+    init(ttlMs: UInt64 = 200) {
+        self.ttlNs = ttlMs * 1_000_000
+    }
+
+    mutating func recordBackspace(now: UInt64) {
+        if now > backspaceDeadline { backspaces = 0 }
+        backspaces += 1
+        backspaceDeadline = now &+ ttlNs
+    }
+
+    mutating func recordUnicode(now: UInt64) {
+        if now > unicodeDeadline { unicodeBatches = 0 }
+        unicodeBatches += 1
+        unicodeDeadline = now &+ ttlNs
+    }
+
+    mutating func consume(keyCode: UInt16, now: UInt64) -> Bool {
+        if keyCode == 51 {
+            if now > backspaceDeadline { backspaces = 0; return false }
+            guard backspaces > 0 else { return false }
+            backspaces -= 1
+            return true
+        }
+        if keyCode == 0 {
+            if now > unicodeDeadline { unicodeBatches = 0; return false }
+            guard unicodeBatches > 0 else { return false }
+            unicodeBatches -= 1
+            return true
+        }
+        return false
+    }
+}
+
 /// 基于 CGEvent Unicode 的直接文字写入器（无需切换剪贴板、无需 IMK Mach 连接，全应用通用）
 final class DirectTextWriter {
     static let shared = DirectTextWriter()
@@ -59,6 +100,12 @@ final class DirectTextWriter {
 
     private let lock = NSLock()
     private var generation = 0
+    private var syntheticTracker = SyntheticKeyTracker()
+
+    func consumeSyntheticKeyDown(keyCode: UInt16) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock { syntheticTracker.consume(keyCode: keyCode, now: now) }
+    }
 
     func resetSession() {
         lock.withLock { generation &+= 1 }
@@ -137,6 +184,10 @@ final class DirectTextWriter {
         up.flags = []
         down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+        if virtualKey == 51 {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.withLock { syntheticTracker.recordBackspace(now: now) }
+        }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
@@ -151,6 +202,8 @@ final class DirectTextWriter {
         up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { syntheticTracker.recordUnicode(now: now) }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true

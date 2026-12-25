@@ -188,11 +188,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         pauseItem.keyEquivalentModifierMask = menuKey.modifiers
         pauseItem.target = self
         menu.addItem(pauseItem)
-        if coordinator.canRecover {
-            let copy = NSMenuItem(title: "复制上一段完整原文", action: #selector(copyDraft), keyEquivalent: "")
-            copy.target = self
-            menu.addItem(copy)
-        }
 
         // 3. 今日字数
         let formatter = NumberFormatter()
@@ -238,10 +233,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     // MARK: - Actions
-
-    @objc private func copyDraft() {
-        if !coordinator.recoverDraft() { AppLog.shared.warn("Route", "recovery copy failed") }
-    }
 
     @objc private func togglePause() {
         coordinator.togglePause()

@@ -8,6 +8,11 @@ final class AutoFocusManager {
     /// 已开启过 AXEnhancedUserInterface 的应用 PID 缓存，避免每次重复跨进程 IPC
     private var enhancedPIDs: Set<pid_t> = []
 
+    private init() {
+        // 避免繁忙宿主（Electron/浏览器）在跨进程 AX 查询时长时间阻塞主线程
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.03)
+    }
+
     enum FocusVerification {
         case editable(AXUIElement)
         case securePassword
@@ -32,6 +37,7 @@ final class AutoFocusManager {
         guard isAccessibilityGranted(), !enhancedPIDs.contains(pid) else { return }
         if enhancedPIDs.count > 64 { enhancedPIDs.removeAll(keepingCapacity: true) }
         let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.03)
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         enhancedPIDs.insert(pid)

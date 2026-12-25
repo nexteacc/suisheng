@@ -96,21 +96,6 @@ final class SessionCoordinator: ObservableObject {
     private var writingToken: UUID?
     private var uncertain = false
     private var checkedMarkedRange = false
-    private var savedDraft = ""
-    private var recoveryExpiry: DispatchWorkItem?
-    var canRecover: Bool { !savedDraft.isEmpty }
-
-    private func preserve(_ text: String) {
-        guard !text.isEmpty, !isSystemSleeping else { return }
-        savedDraft = text
-        recoveryExpiry?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.savedDraft = "" }
-        recoveryExpiry = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: work)
-    }
-
-    func recoverDraft() -> Bool { VerifiedCopy.write(savedDraft) }
-
 
     private func detachTarget() {
         guard sessionActive || isFinishingSession else { return }
@@ -124,6 +109,14 @@ final class SessionCoordinator: ObservableObject {
         DirectTextWriter.shared.resetSession()
         preview.update(draft.text)
         AppLog.shared.info("Route", "id=\(streamID) preview")
+    }
+
+    static func acceptsNativeFocus(role: String?, hadField: Bool, caret: @autoclosure () -> Bool) -> Bool {
+        switch role {
+        case nil, "AXWindow", "AXApplication": return !hadField || caret()
+        case "AXGroup", "AXWebArea": return caret()
+        default: return false
+        }
     }
 
     private func routeDraft() {
@@ -154,9 +147,16 @@ final class SessionCoordinator: ObservableObject {
             if let field, !CFEqual(field, current) { detachTarget(); return }
             targetField = current
         case .nonEditable(let role):
-            guard field == nil, role == "AXWindow" || role == "AXApplication" else { detachTarget(); return }
+            // 写字途中不再每包重复同步查 IMK 插入点（防宿主忙时 1.5s IPC 阻塞主线程）；
+            // 仍拦明确非输入控件，并要求原锁定控件或容器角色保持一致。
+            guard currentWriteEngine == .imk,
+                  Self.acceptsNativeFocus(role: role, hadField: field != nil, caret: field == nil) else {
+                AppLog.shared.info("Route", "id=\(streamID) focusLost role=\(role)")
+                detachTarget()
+                return
+            }
         case .unavailable:
-            if field != nil { detachTarget(); return }
+            guard currentWriteEngine == .imk else { detachTarget(); return }
         }
         guard currentWriteEngine != .preview, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               currentWriteEngine != .imk || activeController?.hasTextClient == true else { detachTarget(); return }
@@ -245,7 +245,6 @@ final class SessionCoordinator: ObservableObject {
         } else if currentWriteEngine == .directUnicode {
             DirectTextWriter.shared.commitInPlaceOnUserKey()
         }
-        preserve(draft.text)
         var notice: String? = interrupted ? "转写中断" : nil
         if writingToken != nil {
             DirectTextWriter.shared.resetSession()
@@ -254,16 +253,10 @@ final class SessionCoordinator: ObservableObject {
         }
         switch CopyPlan.choose(draft, manual: manualCopy, uncertain: uncertain, sleeping: isSystemSleeping) {
         case .none: break
-        case .recover:
-            notice = "可从菜单复制完整原文"
         case .copy(let value):
             let verified = VerifiedCopy.write(value)
             AppLog.shared.info("Route", "id=\(streamID) clipboardVerified=\(verified) count=\(value.count) manual=\(manualCopy)")
-            if verified {
-                notice = interrupted ? "转写中断，已复制草稿" : "已复制，粘贴即可使用"
-            } else {
-                notice = "复制失败"
-            }
+            notice = verified ? "已复制，可粘贴" : "复制失败"
         }
         stopPreview(notice)
         targetField = nil
@@ -536,7 +529,6 @@ final class SessionCoordinator: ObservableObject {
 
     private func handleSystemSleep() {
         isSystemSleeping = true
-        savedDraft = ""
         doubao.cancelPrewarm()
         endVoiceSession(refreshAfter: false)
         systemAudioTap.stop()
@@ -568,10 +560,14 @@ final class SessionCoordinator: ObservableObject {
                 return
             }
             guard self.currentWriteEngine == .directUnicode else { return }
+            let keyCode = event.keyCode
             if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DirectTextWriter.syntheticEventTag {
+                _ = DirectTextWriter.shared.consumeSyntheticKeyDown(keyCode: keyCode)
                 return
             }
-            let keyCode = event.keyCode
+            if DirectTextWriter.shared.consumeSyntheticKeyDown(keyCode: keyCode) {
+                return
+            }
             if keyCode == 36 || keyCode == 76 {
                 DirectTextWriter.shared.commitInPlaceOnUserKey()
                 self.userPressedReturn()
@@ -856,7 +852,9 @@ final class SessionCoordinator: ObservableObject {
             engine = native ? .imk : .preview
         case .nonEditable(let role):
             AutoFocusManager.shared.ensureEnhancedAccessibility(for: pid)
-            engine = native && (role == "AXWindow" || role == "AXApplication") ? .imk : .preview
+            engine = native && Self.acceptsNativeFocus(role: role, hadField: false,
+                caret: activeController?.confirmsInsertionPoint() == true) ? .imk : .preview
+            AppLog.shared.info("Route", "startFocus role=\(role) native=\(native) engine=\(engine)")
         }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
         beginDoubaoStream(engine: engine, field: field, pid: pid)
@@ -934,7 +932,6 @@ final class SessionCoordinator: ObservableObject {
             self.finishFallbackTimer?.cancel()
             self.finishFallbackTimer = nil
             self.stopPreview()
-            if reason != "escape" && reason != "secure" { self.preserve(self.draft.text) }
             self.writingToken = nil
             self.draft = VoiceDraft()
             self.targetField = nil

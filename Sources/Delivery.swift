@@ -1,13 +1,12 @@
 import Cocoa
 
 enum CopyPlan: Equatable {
-    case none, recover, copy(String)
+    case none, copy(String)
 
     static func choose(_ draft: VoiceDraft, manual: Bool, uncertain: Bool, sleeping: Bool) -> CopyPlan {
         guard !sleeping, !draft.text.isEmpty else { return .none }
-        if manual { return .copy(draft.text) }
-        if uncertain || draft.boundaryChanged { return .recover }
-        if draft.detached && !draft.remaining.isEmpty { return .copy(draft.remaining) }
+        if manual || uncertain || draft.boundaryChanged { return .copy(draft.text) }
+        if draft.detached && !draft.remaining.isEmpty { return .copy(draft.text) }
         return .none
     }
 }

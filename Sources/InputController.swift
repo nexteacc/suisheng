@@ -155,6 +155,15 @@ final class SuiShengInputController: IMKInputController {
     }
 
 
+    func confirmsInsertionPoint() -> Bool {
+        guard let client = currentClient else { return false }
+        let range = client.selectedRange()
+        guard range.location != NSNotFound else { return false }
+        var rect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: range.location, lineHeightRectangle: &rect)
+        return rect.height > 0 && NSScreen.screens.contains { $0.frame.contains(NSPoint(x: rect.minX, y: rect.midY)) }
+    }
+
     func hasMarkedRange() -> Bool? {
         guard !currentMarkedText.isEmpty, let client = activeClient() else { return nil }
         let range = client.markedRange()

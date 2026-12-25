@@ -17,6 +17,10 @@ enum SelfTestRunner {
         failures.removeAll()
         print("== 随声 自检开始 ==")
 
+        expect(SessionCoordinator.acceptsNativeFocus(role: "AXWebArea", hadField: false, caret: true), "网页容器有真实插入点时允许输入")
+        expect(!SessionCoordinator.acceptsNativeFocus(role: "AXGroup", hadField: false, caret: false), "普通容器无插入点保留预览")
+        expect(SessionCoordinator.acceptsNativeFocus(role: nil, hadField: true, caret: true), "焦点暂缺但插入点仍在")
+        expect(!SessionCoordinator.acceptsNativeFocus(role: "AXButton", hadField: true, caret: true), "明确非输入控件不能继续写入")
         testEnvParsing()
         testProtocolEncodeFullClientRequest()
         testProtocolEncodeAudioPacket()
@@ -64,15 +68,16 @@ enum SelfTestRunner {
         pending.acceptProgress(from: snapshot)
         pending.detach()
         expect(pending.remaining == "新增" && pending.text == "完整原文新增", "异步回执不覆盖新文字")
-        expect(CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .copy("新增"), "静默只复制未交付尾部")
+        expect(CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .copy("完整原文新增"), "进入预览条静默收尾复制预览条所见全文")
         expect(CopyPlan.choose(pending, manual: true, uncertain: false, sleeping: false) == .copy("完整原文新增"), "主动点击复制完整草稿")
         expect(CopyPlan.choose(pending, manual: true, uncertain: false, sleeping: true) == .none, "锁屏不复制")
-        expect(CopyPlan.choose(pending, manual: false, uncertain: true, sleeping: false) == .recover, "不确定时保留原文不猜测")
+        expect(CopyPlan.choose(pending, manual: false, uncertain: true, sleeping: false) == .copy("完整原文新增"), "写入不确定时同样自动复制完整原文")
         _ = pending.deliver()
         expect(CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .none, "输入框定稿不改剪贴板")
         pending.detach()
+        expect(CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .none, "框内写完后切走且无新预览字不改剪贴板")
         pending.receive([], "新加的部分")
-        expect(pending.boundaryChanged && CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .recover, "跨窗口纠错不能按旧长度截断")
+        expect(pending.boundaryChanged && CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .copy(pending.text), "跨窗口纠错直接自动复制完整原文")
         expect(AppConfig.shared.idleReturnSeconds == 4, "两种产出均为四秒静默")
         testWarmupTiming()
         var startup = StartupAudio()
@@ -86,6 +91,7 @@ enum SelfTestRunner {
         testVADSilenceAndSpeech()
         testCoordinatorStateMachineNoRecursion()
         testDirectDiffEngineStreamingAndCorrections()
+        testSyntheticKeyTracker()
         testHotKeyShortcutFormatting()
         testPCMRingBufferWraparound()
         testAcousticEchoCancellerConvergence()
@@ -380,6 +386,25 @@ enum SelfTestRunner {
         expect(op5.backspaces == 0, "DirectDiff 阶段 5：commitInPlace 后不回删用户已发送文本")
         exec(op5)
         expect(String(screen) == "今天货物已经发出了，Minh 预计周五到👍。收到谢谢", "DirectDiff 阶段 5：追加准确")
+    }
+
+    private static func testSyntheticKeyTracker() {
+        var tracker = SyntheticKeyTracker(ttlMs: 200)
+        let t0: UInt64 = 1_000_000_000
+        expect(!tracker.consume(keyCode: 51, now: t0), "SyntheticKeyTracker 无合成退格时放行真实退格")
+        expect(!tracker.consume(keyCode: 36, now: t0), "SyntheticKeyTracker 永不吞掉回车键")
+
+        tracker.recordBackspace(now: t0)
+        tracker.recordBackspace(now: t0 + 1_000_000)
+        tracker.recordUnicode(now: t0 + 2_000_000)
+        expect(tracker.consume(keyCode: 51, now: t0 + 5_000_000), "SyntheticKeyTracker 精确消费第 1 个合成退格")
+        expect(tracker.consume(keyCode: 51, now: t0 + 6_000_000), "SyntheticKeyTracker 精确消费第 2 个合成退格")
+        expect(!tracker.consume(keyCode: 51, now: t0 + 7_000_000), "SyntheticKeyTracker 第 3 个退格识别为真实按键")
+        expect(tracker.consume(keyCode: 0, now: t0 + 8_000_000), "SyntheticKeyTracker 精确消费合成字符批次")
+        expect(!tracker.consume(keyCode: 0, now: t0 + 9_000_000), "SyntheticKeyTracker 消费完后放行真实按键")
+
+        tracker.recordBackspace(now: t0 + 10_000_000)
+        expect(!tracker.consume(keyCode: 51, now: t0 + 250_000_000), "SyntheticKeyTracker 超时后不误吞真实退格")
     }
 
     private static func testHotKeyShortcutFormatting() {
