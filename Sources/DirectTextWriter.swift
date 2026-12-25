@@ -57,7 +57,11 @@ final class DirectTextWriter {
 
     private init() {}
 
+    private let lock = NSLock()
+    private var generation = 0
+
     func resetSession() {
+        lock.withLock { generation &+= 1 }
         writerQueue.async {
             self.diffEngine.reset()
         }
@@ -69,68 +73,78 @@ final class DirectTextWriter {
         }
     }
 
-    func applyTranscript(newlyDefinite: [String], partial: String, firstStreamID: Int? = nil) {
-        let committedText = newlyDefinite.joined()
-        if !committedText.isEmpty {
-            AppConfig.shared.recordWrittenCharacters(committedText)
+    func applyTranscript(newlyDefinite: [String], partial: String, targetPID: pid_t, field: AXUIElement, completion: @escaping (Bool) -> Void) {
+        let token = lock.withLock { generation }
+        let valid = {
+            self.lock.withLock { self.generation == token }
+                && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
         }
-
         writerQueue.async {
+            let permitted = { valid() && AutoFocusManager.shared.stillFocused(field) }
+            var sent = false
+            defer {
+                let ok = sent
+                DispatchQueue.main.async { completion(ok) }
+            }
+            guard permitted() else { return }
             let op = self.diffEngine.apply(newlyDefinite: newlyDefinite, partial: partial)
-            guard !op.isEmpty else { return }
-            self.postWriteOp(op)
-            if let id = firstStreamID { AppLog.shared.info("Perf", "id=\(id) directCallReturned") }
+            sent = op.isEmpty || self.postWriteOp(op, valid: permitted)
         }
     }
 
-    private func postWriteOp(_ op: DirectDiffEngine.WriteOp) {
-        guard let src = CGEventSource(stateID: .privateState) else { return }
+    private func postWriteOp(_ op: DirectDiffEngine.WriteOp, valid: () -> Bool) -> Bool {
+        guard let src = CGEventSource(stateID: .privateState) else { return false }
         lastSyntheticKeyTime = Date()
 
         // 1. 先发送必要的退格键（修正之前未定稿的同音错字）
         if op.backspaces > 0 {
             for _ in 0..<op.backspaces {
-                postKey(source: src, virtualKey: 51) // 51 = Delete / Backspace
+                guard valid() else { return false }
+                guard postKey(source: src, virtualKey: 51) else { return false }
                 usleep(600)
             }
         }
 
         // 2. 按字符边界分块（每块不超过 16 个 UTF-16 单元，绝不劈开代理对/Emoji）发送 Unicode 文字
-        guard !op.textToInsert.isEmpty else { return }
+        guard !op.textToInsert.isEmpty else { return true }
         var batch: [UniChar] = []
         batch.reserveCapacity(16)
 
         for ch in op.textToInsert {
             let units = Array(String(ch).utf16)
             if !batch.isEmpty && (batch.count + units.count > 16) {
-                postUnicodeBatch(source: src, units: &batch)
+                guard valid() else { return false }
+                guard postUnicodeBatch(source: src, units: &batch) else { return false }
                 batch.removeAll(keepingCapacity: true)
                 usleep(600)
             }
             batch.append(contentsOf: units)
         }
         if !batch.isEmpty {
-            postUnicodeBatch(source: src, units: &batch)
+            guard valid() else { return false }
+            guard postUnicodeBatch(source: src, units: &batch) else { return false }
         }
 
         lastSyntheticKeyTime = Date()
         AppLog.shared.info("DirectWriter", "wrote backspaces=\(op.backspaces) insertLen=\(op.textToInsert.count)")
+        return true
     }
 
-    private func postKey(source: CGEventSource, virtualKey: CGKeyCode) {
+    private func postKey(source: CGEventSource, virtualKey: CGKeyCode) -> Bool {
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else { return }
+              let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else { return false }
         down.flags = []
         up.flags = []
         down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        return true
     }
 
-    private func postUnicodeBatch(source: CGEventSource, units: inout [UniChar]) {
+    private func postUnicodeBatch(source: CGEventSource, units: inout [UniChar]) -> Bool {
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return }
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return false }
         down.flags = []
         up.flags = []
         down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
@@ -139,5 +153,6 @@ final class DirectTextWriter {
         up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        return true
     }
 }

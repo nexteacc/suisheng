@@ -93,9 +93,6 @@ private struct GeneralSettingsTab: View {
                             }
                         }
 
-                    Divider().padding(.vertical, 12)
-
-                    SettingsToggleRow(title: "自动进入输入框", isOn: $config.autoFocusInputBox)
                 }
             }
 
@@ -641,7 +638,7 @@ private struct PermissionsSettingsTab: View {
             PermissionRowCard(
                 icon: "cursorarrow.click.2",
                 title: "辅助功能",
-                subtitle: "自动进入输入框",
+                subtitle: "识别当前输入框",
                 isGranted: axGranted,
                 actionTitle: "去授权"
             ) {

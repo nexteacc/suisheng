@@ -9,7 +9,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var animTimer: Timer?
     private var animPhase: Int = 0
-    private var isFlashingNoCursor = false
 
     override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -30,24 +29,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 self?.updateIcon(for: state)
             }
             .store(in: &cancellables)
-
-        coordinator.$noCursorFlashCount
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.flashNoCursorHint()
-            }
-            .store(in: &cancellables)
-    }
-
-    private func flashNoCursorHint() {
-        isFlashingNoCursor = true
-        updateIcon(for: coordinator.state)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else { return }
-            self.isFlashingNoCursor = false
-            self.updateIcon(for: self.coordinator.state)
-        }
     }
 
     // MARK: - 图标绘制（待命 / 书写中 / 已暂停）
@@ -67,7 +48,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .startingMic, .paused, .inactiveInputSource, .sleeping:
             renderIcon(mode: .paused)
         case .standby:
-            renderIcon(mode: isFlashingNoCursor ? .flashAmber : .standby)
+            renderIcon(mode: .standby)
         case .missingCredentials, .missingMicPermission, .error:
             renderIcon(mode: .warning)
         }
@@ -78,7 +59,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case writing(phase: Int)
         case paused
         case warning
-        case flashAmber
     }
 
     private func renderIcon(mode: IconMode) {
@@ -107,7 +87,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 baseHeights = [0.30, 0.55, 0.85, 0.55, 0.35]
                 color = NSColor.black.withAlphaComponent(0.45)
                 drawSlash = true
-            case .warning, .flashAmber:
+            case .warning:
                 baseHeights = [0.30, 0.55, 0.85, 0.55, 0.35]
                 color = .systemOrange
             }
@@ -157,7 +137,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         switch mode {
         case .standby, .paused:
             image.isTemplate = true
-        case .writing, .warning, .flashAmber:
+        case .writing, .warning:
             image.isTemplate = false
         }
 
@@ -176,7 +156,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             item.target = self
             item.image = makeStatusDot(color: .systemOrange)
             menu.addItem(item)
-        } else if config.autoFocusInputBox && !AutoFocusManager.shared.isAccessibilityGranted() {
+        } else if !AutoFocusManager.shared.isAccessibilityGranted() {
             let item = NSMenuItem(title: "授权辅助功能…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
             item.target = self
             item.image = makeStatusDot(color: .systemOrange)
@@ -208,6 +188,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         pauseItem.keyEquivalentModifierMask = menuKey.modifiers
         pauseItem.target = self
         menu.addItem(pauseItem)
+        if coordinator.canRecover {
+            let copy = NSMenuItem(title: "复制上一段完整原文", action: #selector(copyDraft), keyEquivalent: "")
+            copy.target = self
+            menu.addItem(copy)
+        }
 
         // 3. 今日字数
         let formatter = NumberFormatter()
@@ -253,6 +238,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     // MARK: - Actions
+
+    @objc private func copyDraft() {
+        if !coordinator.recoverDraft() { AppLog.shared.warn("Route", "recovery copy failed") }
+    }
 
     @objc private func togglePause() {
         coordinator.togglePause()

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import AVFoundation
 import CoreAudio
@@ -152,6 +153,12 @@ final class MicCapture {
     }
 
     static func requestPermission(completion: @escaping (Bool) -> Void) {
+        if authorizationStatus() == .denied,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+            completion(false)
+            return
+        }
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             DispatchQueue.main.async { completion(granted) }
         }

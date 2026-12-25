@@ -24,6 +24,56 @@ enum SelfTestRunner {
         testProtocolDecodeErrorPacket()
         testUtteranceTracker()
         testSilentUtterance()
+        var draft = VoiceDraft()
+        draft.receive([], "跨平")
+        draft.receive([], "跨屏")
+        expect(draft.text == "跨屏", "预览替换未定稿尾部")
+        draft.receive(["跨屏"], "继续")
+        draft.detach()
+        draft.receive([], "")
+        expect(draft.detached && draft.text == "跨屏继续", "失焦和空包保留草稿")
+        draft.receive(["继续说话"], "。")
+        expect(draft.text == "跨屏继续说话。" && draft.detached, "切换后仅预览且不重复定稿")
+        draft = VoiceDraft()
+        expect(!draft.detached && draft.text.isEmpty, "新会话清空草稿")
+        draft.detach()
+        draft.receive(["先说"], "再点")
+        let first = draft.deliver()
+        expect(first?.final == "先说" && first?.partial == "再点" && !draft.detached, "光标出现时交付积累的定稿和临时文字")
+        expect(draft.deliver() == nil, "重复焦点回调不会重复输入")
+        draft.detach()
+        expect(draft.remaining.isEmpty, "已写入部分不再复制")
+        draft.receive([], "再点新的输入框")
+        expect(draft.remaining == "新的输入框", "失焦时只积累尚未交付的部分")
+        let resumed = draft.deliver()
+        expect(resumed?.final == "" && resumed?.partial == "新的输入框", "切应用只接续未写入部分")
+        draft.receive(["再点新的输入框。"], "继续")
+        let corrected = draft.deliver()
+        expect(corrected?.final == "新的输入框。" && corrected?.partial == "继续", "跨窗口定稿不会重放前半句")
+        draft.detach()
+        draft.detach()
+        draft.receive(["继续"], "第三次")
+        expect(draft.deliver()?.partial == "第三次" && draft.deliver() == nil, "反复切应用不丢失不重复")
+        var pending = VoiceDraft()
+        pending.detach()
+        pending.receive(["完整"], "原文")
+        var snapshot = pending
+        _ = snapshot.deliver()
+        expect(pending.remaining == "完整原文", "发送未完成不推进交付位置")
+        pending.receive(["原文"], "新增")
+        pending.acceptProgress(from: snapshot)
+        pending.detach()
+        expect(pending.remaining == "新增" && pending.text == "完整原文新增", "异步回执不覆盖新文字")
+        expect(CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .copy("新增"), "静默只复制未交付尾部")
+        expect(CopyPlan.choose(pending, manual: true, uncertain: false, sleeping: false) == .copy("完整原文新增"), "主动点击复制完整草稿")
+        expect(CopyPlan.choose(pending, manual: true, uncertain: false, sleeping: true) == .none, "锁屏不复制")
+        expect(CopyPlan.choose(pending, manual: false, uncertain: true, sleeping: false) == .recover, "不确定时保留原文不猜测")
+        _ = pending.deliver()
+        expect(CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .none, "输入框定稿不改剪贴板")
+        pending.detach()
+        pending.receive([], "新加的部分")
+        expect(pending.boundaryChanged && CopyPlan.choose(pending, manual: false, uncertain: false, sleeping: false) == .recover, "跨窗口纠错不能按旧长度截断")
+        expect(AppConfig.shared.idleReturnSeconds == 4, "两种产出均为四秒静默")
         testWarmupTiming()
         var startup = StartupAudio()
         let small = Data(repeating: 1, count: 1920)
@@ -34,7 +84,6 @@ enum SelfTestRunner {
         expect(startup.byteCount == 192000 && startup.droppedBytes == 6400, "混合包按六秒音频封顶")
         expect(startup.chunks.first == small && startup.chunks.last == large, "缓存顺序与重放顺序一致")
         testVADSilenceAndSpeech()
-        testAutoFocusCandidateRanking()
         testCoordinatorStateMachineNoRecursion()
         testDirectDiffEngineStreamingAndCorrections()
         testHotKeyShortcutFormatting()
@@ -268,41 +317,17 @@ enum SelfTestRunner {
             if vad.process(pcm16: speechFrame) { triggeredOnSpeech = true }
         }
         expect(triggeredOnSpeech, "VAD 近场人声正确触发")
+        expect(!vad.sustainedVoice, "100ms声音可启动后台但不显示")
+        for _ in 0..<8 { vad.process(pcm16: speechFrame) }
+        expect(vad.sustainedVoice, "连续260ms允许前台反馈")
+        vad.process(pcm16: silenceFrame)
+        expect(!vad.sustainedVoice && !vad.hasVoiceFrame && vad.isSpeaking, "静默释放缓冲不延长四秒计时")
 
         // 4. 回到静音 20 帧后应释放
         for _ in 0..<20 {
             vad.process(pcm16: silenceFrame)
         }
         expect(!vad.isSpeaking, "VAD 静音后自动释放")
-    }
-
-    private static func testAutoFocusCandidateRanking() {
-        let searchBox = AutoFocusManager.InputCandidate(
-            role: "AXTextField",
-            subrole: "AXSearchField",
-            frame: CGRect(x: 20, y: 60, width: 200, height: 28),
-            isSearch: true
-        )
-        let chatBox = AutoFocusManager.InputCandidate(
-            role: "AXTextArea",
-            subrole: "",
-            frame: CGRect(x: 260, y: 520, width: 480, height: 110),
-            isSearch: false
-        )
-        let topField = AutoFocusManager.InputCandidate(
-            role: "AXTextField",
-            subrole: "",
-            frame: CGRect(x: 260, y: 120, width: 300, height: 28),
-            isSearch: false
-        )
-
-        // 鼠标在联系人列表上（远离两个输入框）=> 优先选底部聊天框，不选顶部搜索框
-        let pick1 = AutoFocusManager.pickBestCandidateIndex([searchBox, chatBox], mouseLocation: CGPoint(x: 100, y: 260))
-        expect(pick1 == 1, "AutoFocus 优先选聊天框而非搜索框")
-
-        // 鼠标停在上方普通输入框附近 => 优先选鼠标附近的那个
-        let pick2 = AutoFocusManager.pickBestCandidateIndex([topField, chatBox], mouseLocation: CGPoint(x: 320, y: 130))
-        expect(pick2 == 0, "AutoFocus 鼠标悬停就近优先")
     }
 
     private static func testCoordinatorStateMachineNoRecursion() {

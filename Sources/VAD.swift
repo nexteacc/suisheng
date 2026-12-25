@@ -7,10 +7,13 @@ final class VoiceActivityDetector {
     /// 灵敏度 0.0（严格近场，抗杂音）~ 1.0（轻声也能触发）
     var sensitivity: Double = 0.65
 
+    private(set) var frameRMS = 0.0
     private(set) var triggerRMS = 0.0
     private(set) var triggerSNR = 0.0
     private var noiseFloorRMS: Double = 0.003
     private var consecutiveSpeechFrames: Int = 0
+    var hasVoiceFrame: Bool { consecutiveSpeechFrames > 0 }
+    var sustainedVoice: Bool { consecutiveSpeechFrames >= 13 }
     private var consecutiveSilenceFrames: Int = 0
     private var floatScratch: [Float] = [Float](repeating: 0, count: 320)
     private(set) var isSpeaking: Bool = false
@@ -56,6 +59,7 @@ final class VoiceActivityDetector {
         }
 
         let rms = Double(rmsFloat) / 32768.0
+        frameRMS = rms
         let zcr = Double(zeroCrossings) / Double(sampleCount)
 
         // 近场门控（平衡灵敏度与抗远场杂音）：

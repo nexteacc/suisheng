@@ -28,12 +28,13 @@ final class SuiShengInputController: IMKInputController {
     }
 
     /// 显示正在识别中的文字（带下划线，可被豆包后续返回动态纠错替换）
-    func updateMarkedText(_ text: String) {
+    @discardableResult
+    func updateMarkedText(_ text: String) -> Bool {
         guard let client = activeClient() else {
             AppLog.shared.warn("IMK", "updateMarkedText skipped: activeClient is nil")
-            return
+            return false
         }
-        if text.isEmpty && currentMarkedText.isEmpty { return }
+        if text.isEmpty && currentMarkedText.isEmpty { return true }
         currentMarkedText = text
         let attr: [NSAttributedString.Key: Any] = [
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -43,19 +44,22 @@ final class SuiShengInputController: IMKInputController {
         let selection = NSRange(location: (text as NSString).length, length: 0)
         let replace = NSRange(location: NSNotFound, length: NSNotFound)
         client.setMarkedText(attributed, selectionRange: selection, replacementRange: replace)
+        return true
     }
 
     /// 正式写入已定稿的文字（下划线消失，成为正式内容）
-    func commitText(_ text: String) {
+    @discardableResult
+    func commitText(_ text: String) -> Bool {
         guard let client = activeClient(), !text.isEmpty else {
             if !text.isEmpty { AppLog.shared.warn("IMK", "commitText skipped: activeClient is nil") }
-            return
+            return false
         }
         currentMarkedText = ""
         let replace = NSRange(location: NSNotFound, length: NSNotFound)
         client.insertText(text, replacementRange: replace)
         AppLog.shared.info("IMK", "insertText len=\(text.count)")
         AppConfig.shared.recordWrittenCharacters(text)
+        return true
     }
 
     /// 将当前残留的未定稿文字直接定稿写入
@@ -149,6 +153,15 @@ final class SuiShengInputController: IMKInputController {
     @objc private func openSettingsFromIMK() {
         AppDelegate.shared?.showSettings()
     }
+
+
+    func hasMarkedRange() -> Bool? {
+        guard !currentMarkedText.isEmpty, let client = activeClient() else { return nil }
+        let range = client.markedRange()
+        return range.location != NSNotFound && range.length > 0
+    }
+
+    var hasTextClient: Bool { activeClient() != nil }
 
     func currentBundleID() -> String {
         activeClient()?.bundleIdentifier() ?? "unknown"

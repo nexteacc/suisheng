@@ -36,10 +36,6 @@ final class AppConfig: ObservableObject {
     @Published var selectedMicrophoneUID: String {
         didSet { defaults.set(selectedMicrophoneUID, forKey: Keys.selectedMicrophoneUID) }
     }
-    /// 无光标时自动定位当前窗口输入框并放入光标（需辅助功能权限）
-    @Published var autoFocusInputBox: Bool {
-        didSet { defaults.set(autoFocusInputBox, forKey: Keys.autoFocusInputBox) }
-    }
     /// 暂停/恢复麦克风聆听的全局快捷键（默认 Fn，可自定义单按 Fn/⌥/⌘/⌃、F1~F19 或任意组合键）
     @Published var toggleShortcut: HotKeyShortcut {
         didSet {
@@ -50,8 +46,7 @@ final class AppConfig: ObservableObject {
             HotKeyManager.shared.register(toggleShortcut)
         }
     }
-    /// 静默 6 秒自动断开豆包连接（省钱、不传静音）
-    let idleReturnSeconds: Double = 6.0
+    let idleReturnSeconds: Double = 4.0
     /// 是否已完成首次引导
     @Published var onboardingCompleted: Bool {
         didSet { defaults.set(onboardingCompleted, forKey: Keys.onboardingCompleted) }
@@ -79,7 +74,6 @@ final class AppConfig: ObservableObject {
         static let autoPolish = "write.autoPolish"
         static let echoCancellationEnabled = "listen.echoCancellationEnabled"
         static let selectedMicrophoneUID = "listen.selectedMicrophoneUID"
-        static let autoFocusInputBox = "general.autoFocusInputBox"
         static let toggleShortcutKind = "shortcut.toggleKind"
         static let toggleShortcutKeyCode = "shortcut.toggleKeyCode"
         static let toggleShortcutModifiers = "shortcut.toggleModifiers"
@@ -98,7 +92,6 @@ final class AppConfig: ObservableObject {
         self.autoPolish = defaults.object(forKey: Keys.autoPolish) as? Bool ?? true
         self.echoCancellationEnabled = defaults.object(forKey: Keys.echoCancellationEnabled) as? Bool ?? true
         self.selectedMicrophoneUID = defaults.string(forKey: Keys.selectedMicrophoneUID) ?? ""
-        self.autoFocusInputBox = defaults.object(forKey: Keys.autoFocusInputBox) as? Bool ?? true
         if let kindRaw = defaults.string(forKey: Keys.toggleShortcutKind),
            let kind = HotKeyShortcut.Kind(rawValue: kindRaw),
            let savedCode = defaults.object(forKey: Keys.toggleShortcutKeyCode) as? Int,
